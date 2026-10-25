@@ -57,6 +57,33 @@ class UsbMuxIssue100RegressionTest {
         } finally { host.close() }
     }
 
+    @Test fun invalidHandshakeConsumesPipeAndKeepsProtocolFailureWhenCloseThrows() {
+        UsbEvidenceReplay.transfers.add(versionReplyWithPadding.copyOf(20).also { it[11] = 3 })
+        UsbEvidenceReplay.closeFailure = IllegalStateException("close failed")
+        val pipe = pipe()
+        try {
+            Iap2UsbMuxHost.open(pipe)
+            org.junit.Assert.fail("invalid version must fail")
+        } catch (error: IphoneUsbException.Protocol) {
+            assertTrue(error.message!!.contains("Invalid USBMUX version reply"))
+            assertEquals("close failed", error.suppressed.single().message)
+            assertTrue(ReflectionHelpers.getField(pipe, "closed"))
+            assertEquals(1, UsbEvidenceReplay.connectionCloses)
+        }
+    }
+
+    @Test fun invalidOpenArgumentDoesNotConsumePipe() {
+        val pipe = pipe()
+        try {
+            Iap2UsbMuxHost.open(pipe, readTimeoutMillis = 0)
+            org.junit.Assert.fail("invalid timeout must fail")
+        } catch (_: IllegalArgumentException) {
+            assertEquals(false, ReflectionHelpers.getField<Boolean>(pipe, "closed"))
+            assertEquals(0, UsbEvidenceReplay.connectionCloses)
+        } finally { pipe.close() }
+        assertEquals(1, UsbEvidenceReplay.connectionCloses)
+    }
+
     @Test fun capturedVersionAndSynAckPaddingDoNotDesynchronizeTheNextFrame() {
         val host = host()
         UsbEvidenceReplay.transfers.add(versionReplyWithPadding)
@@ -234,9 +261,12 @@ object UsbEvidenceReplay {
     var cancelled = false
     var completedReads = 0
     var timedOutReads = 0
+    var connectionCloses = 0
+    var closeFailure: RuntimeException? = null
     fun reset() {
         transfers.clear(); writes.clear()
         request = null; buffer = null; cancelled = false; completedReads = 0; timedOutReads = 0
+        connectionCloses = 0; closeFailure = null
     }
 }
 
@@ -258,7 +288,10 @@ class EvidenceUsbConnectionShadow {
         UsbEvidenceReplay.completedReads++
         return UsbEvidenceReplay.request!!
     }
-    @Implementation fun close() = Unit
+    @Implementation fun close() {
+        UsbEvidenceReplay.connectionCloses++
+        UsbEvidenceReplay.closeFailure?.let { throw it }
+    }
 }
 
 @Implements(UsbRequest::class)

@@ -203,7 +203,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     private var pendingWireless = false
     private var bluetoothSettingsVisited = false
     private var initialLaunch = true
-    private var notificationTransport = true
+    private var notificationTransport: Boolean? = null
     private var exportInProgress = false
     private var usbPermissionOperation: UsbPermissionSetup.Operation? = null
     private var usbPermissionDialog: AlertDialog? = null
@@ -330,7 +330,12 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         val savedFieldsReadable: Boolean = false,
     )
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        connect(notificationTransport)
+        val transport = notificationTransport
+        notificationTransport = null // Consume before continuing, including when permission was refused.
+        if (transport != null && !isFinishing && !isDestroyed) {
+            initialLaunch = false
+            connect(transport)
+        }
     }
     private val tick = object : Runnable {
         override fun run() { refreshInstallState(); refreshStatus(); handler.postDelayed(this, 1000) }
@@ -405,6 +410,10 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        notificationTransport = savedInstanceState?.takeIf { it.containsKey("notification_transport") }
+            ?.getBoolean("notification_transport")
+        initialLaunch = savedInstanceState?.getBoolean("initial_launch", false) ?: true
+        if (notificationTransport != null) initialLaunch = false
         Lynk06OemNavigationGuard.recoverOnAppOpened(applicationContext)
         // Back on the home page finishes this activity while the session runs on, so the icon lands here.
         if (savedInstanceState == null && isLauncherIntent(intent) && CarPlayBackgroundSession.hasSession()) {
@@ -484,11 +493,13 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     private fun consumeBluetoothAutoConnectIntent(intent: Intent): Boolean {
         val requested = intent.getBooleanExtra(PhoneBluetoothReceiver.EXTRA_AUTO_CONNECT, false)
         intent.removeExtra(PhoneBluetoothReceiver.EXTRA_AUTO_CONNECT)
-        return requested && DiPlayPreferences.connectOnPhoneBluetooth(this) &&
+        return requested && notificationTransport == null && DiPlayPreferences.connectOnPhoneBluetooth(this) &&
             DiPlayPreferences.phoneAddress(this) != null && setupError == null &&
             !CarPlayBackgroundSession.hasSession()
     }
     override fun onSaveInstanceState(outState: Bundle) {
+        notificationTransport?.let { outState.putBoolean("notification_transport", it) }
+        outState.putBoolean("initial_launch", initialLaunch)
         outState.putString("page", page)
         outState.putString("settings_category", settingsCategory.name)
         connectionSettingsReturnCategory?.let { outState.putString("connection_settings_return_category", it.name) }
@@ -580,7 +591,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         pausedForAdbSwitchChange = false
         if (initialLaunch) {
             initialLaunch = false
-            if (setupError == null && !CarPlayBackgroundSession.hasSession() &&
+            if (notificationTransport == null && setupError == null && !CarPlayBackgroundSession.hasSession() &&
                 DiPlayPreferences.autoConnect(this) && intent.getStringExtra("page") == null && page != "setup") {
                 handler.post { connect(DiPlayPreferences.autoConnectWireless(this)) }
             }
@@ -5731,6 +5742,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     }
 
     private fun connect(wireless: Boolean) {
+        if (isFinishing || isDestroyed || notificationTransport != null) return
         // 连接控制器接管热点就绪检查，取消界面侧的预准备任务。
         hotspotPreparation.cancel()
         explicitWirelessSelection = false
@@ -5752,12 +5764,15 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED && !preferences.getBoolean("notification_asked", false)) {
             preferences.edit().putBoolean("notification_asked", true).apply()
             notificationTransport = wireless
+            initialLaunch = false
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
             return
         }
         val open = {
-            AirPlayPersistence.saveWirelessEnabled(this, wireless)
-            openProjection()
+            if (!isFinishing && !isDestroyed) {
+                AirPlayPersistence.saveWirelessEnabled(this, wireless)
+                openProjection()
+            }
         }
         if (CarPlayBackgroundSession.hasSession()) CarPlayBackgroundSession.stop { runOnUiThread { open() } }
         else open()

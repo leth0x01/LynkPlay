@@ -13,6 +13,7 @@ import android.util.Log
 import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Publishes CarPlay route arrows, distance and street to BYD's native windshield HUD. */
 internal object BydHudBridge {
@@ -33,11 +34,17 @@ internal object BydHudBridge {
         Thread(task, "diplay-hud-callback").apply { isDaemon = true }
     }
     private val lock = Any()
-    private val route = BydHudRouteState()
+    private var elapsedRealtime: () -> Long = SystemClock::elapsedRealtime
+    private var routeNanoTime: () -> Long = System::nanoTime
+    private val route = BydHudRouteState(nanoTime = { routeNanoTime() })
     private var context: Context? = null
     private var binder: IBinder? = null
     private var binding = false
     private var started = false
+    private var registered = false
+    private var connectionGeneration = 0L
+    private var startFailures = 0
+    private var nextStartAtMillis = 0L
     private var senderStarted = false
     private var guidanceSentLogged = false
     private var showing = false
@@ -47,7 +54,8 @@ internal object BydHudBridge {
     private var nextBindAtMillis = 0L
 
     // The gateway pings registered callbacks and drops registrations that do not answer like an AIDL stub.
-    private val callback = object : Binder() {
+    private fun callback(generation: Long): Binder = object : Binder() {
+        private val readyQueued = AtomicBoolean(false)
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean = when (code) {
             INTERFACE_TRANSACTION -> { reply?.writeString(CALLBACK_TOKEN); true }
             FIRST_CALL_TRANSACTION -> {
@@ -59,7 +67,20 @@ internal object BydHudBridge {
             FIRST_CALL_TRANSACTION + 1 -> {
                 data.enforceInterface(CALLBACK_TOKEN)
                 val ready = data.readInt() != 0
-                Log.i(TAG, "SOME/IP HAL ready=$ready")
+                // Never call back into the gateway (or acquire lock) on its Binder thread.
+                // A callback may arrive synchronously during registration/start.
+                if (ready && readyQueued.compareAndSet(false, true)) {
+                    onGatewayCallback {
+                        try {
+                            if (generation == connectionGeneration && registered && !started) {
+                                ensureStartedLocked()
+                                sendCurrentLocked()
+                            }
+                        } finally {
+                            readyQueued.set(false)
+                        }
+                    }
+                }
                 reply?.writeNoException()
                 true
             }
@@ -111,7 +132,8 @@ internal object BydHudBridge {
     }
 
     private fun tick() = synchronized(lock) {
-        if (binder == null && !binding && SystemClock.elapsedRealtime() >= nextBindAtMillis) bindLocked()
+        if (binder == null && !binding && elapsedRealtime() >= nextBindAtMillis) bindLocked()
+        ensureStartedLocked()
         sendCurrentLocked()
     }
 
@@ -202,7 +224,7 @@ internal object BydHudBridge {
     // Logged once per run of refusals; the retries back off instead of repeating every tick.
     private fun refused() {
         refusedBinds++
-        nextBindAtMillis = SystemClock.elapsedRealtime() + BydHudProtocol.bindRetryMillis(refusedBinds)
+        nextBindAtMillis = elapsedRealtime() + BydHudProtocol.bindRetryMillis(refusedBinds)
         if (refusedBinds == 1) Log.i(TAG, "bindService=false; retrying with backoff up to ${BydHudProtocol.MAX_BIND_RETRY_MILLIS / 1000}s")
     }
 
@@ -216,25 +238,64 @@ internal object BydHudBridge {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) = onGatewayCallback {
+            if (binder === service) return@onGatewayCallback
+            connectionGeneration++
             binder = service
             binding = true
-            val registered = transactLocked(TX_REGISTER_CALLBACK, returnsValue = false) { it.writeStrongBinder(callback) }
-            val startResult = if (registered == 0) transactLocked(TX_START_SERVICE) { it.writeLong(SERVICE_ID) } else -1
-            // Firmware explicitly treats 13 as an already-started service.
-            started = BydHudProtocol.serviceStarted(startResult)
-            Log.i(TAG, "SOME/IP connected, callback=$registered startResult=$startResult started=$started")
+            registered = false
+            started = false
+            startFailures = 0
+            nextStartAtMillis = 0L
             showing = false
+            val callbackResult = transactLocked(TX_REGISTER_CALLBACK, returnsValue = false) {
+                it.writeStrongBinder(callback(connectionGeneration))
+            }
+            registered = callbackResult == 0
+            // An unknown registration result may have remote side effects. Do not register again
+            // or force an unbind: only the existing disconnect/death path establishes a new connection.
+            Log.i(TAG, "SOME/IP connected, registered=$registered; physical rendering unconfirmed")
+            ensureStartedLocked()
             sendCurrentLocked()
         }
 
         // BIND_AUTO_CREATE reconnects after a gateway restart without a second binding.
         override fun onServiceDisconnected(name: ComponentName) = onGatewayCallback {
+            connectionGeneration++
             binder = null
+            registered = false
             started = false
+            startFailures = 0
+            nextStartAtMillis = 0L
         }
 
         override fun onBindingDied(name: ComponentName) = onGatewayCallback { resetBindingLocked() }
         override fun onNullBinding(name: ComponentName) = onGatewayCallback { resetBindingLocked() }
+    }
+
+    /** Only confirmed registration permits same-Binder start retries; ready cannot bypass the deadline. */
+    private fun ensureStartedLocked() {
+        val target = binder ?: return
+        if (started || !registered) return
+        if (!target.isBinderAlive) {
+            resetBindingLocked()
+            return
+        }
+        val now = elapsedRealtime()
+        if (now < nextStartAtMillis) return
+        val result = transactLocked(TX_START_SERVICE) { it.writeLong(SERVICE_ID) }
+        // Firmware explicitly treats 13 as already started, not as an event-send success.
+        started = BydHudProtocol.serviceStarted(result)
+        if (started) {
+            startFailures = 0
+            nextStartAtMillis = 0L
+            Log.i(TAG, "SOME/IP startResult=$result started=true; physical rendering unconfirmed")
+        } else {
+            startFailures = (startFailures + 1).coerceAtMost(7)
+            val delay = (1_000L shl (startFailures - 1)).coerceAtMost(60_000L)
+            nextStartAtMillis = elapsedRealtime() + delay
+            if (startFailures == 1) Log.i(TAG, "SOME/IP startResult=$result; registered start retry backs off 1s..60s")
+            if (!target.isBinderAlive) resetBindingLocked()
+        }
     }
 
     private inline fun transactLocked(code: Int, returnsValue: Boolean = true, write: (Parcel) -> Unit): Int {
@@ -280,9 +341,13 @@ internal object BydHudBridge {
         if (appContext != null && binding) {
             runCatching { appContext.unbindService(connection) }
         }
+        connectionGeneration++
         binder = null
         binding = false
+        registered = false
         started = false
+        startFailures = 0
+        nextStartAtMillis = 0L
         showing = false
         guidanceSentLogged = false
     }

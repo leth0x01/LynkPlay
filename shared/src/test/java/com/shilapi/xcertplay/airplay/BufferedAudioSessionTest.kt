@@ -1,9 +1,6 @@
 package com.shilapi.xcertplay.airplay
 
 import java.net.Socket
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.SocketAddress
 import java.io.DataOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -11,6 +8,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -53,6 +51,33 @@ class BufferedAudioSessionTest {
             assertEquals(200, handle(session, "GETANCHOR", ByteArray(0)).status)
             assertEquals(1, controls)
         } finally { session.close() }
+    }
+
+    @Test
+    fun getAnchorActuallyEncodesFractionOneThroughTheResponseAndWireFraming() {
+        for (fraction in listOf(1L, 65536L, 0x80000000L, 0xffffffffL)) {
+            val ntp = java.math.BigInteger.valueOf(2_208_988_800L + 100).shiftLeft(32)
+                .or(java.math.BigInteger.valueOf(fraction))
+            val session = session(media = object : AirPlayMediaHandler {
+                override fun onBufferedAudioControl(session: AirPlaySession, method: String, body: Map<String, Any?>): Map<String, Any?> {
+                    assertEquals("GETANCHOR", method)
+                    return BufferedAudioStream.anchorPlist(1024, ntp, 1)
+                }
+            })
+            try {
+                val response = handle(session, "GETANCHOR", ByteArray(0))
+                val request = RtspMessage.Request("GETANCHOR", "/", "RTSP/1.0", emptyMap(), ByteArray(0))
+                val framed = RtspMessage.parseMessages(RtspMessage.buildResponse(request, response)).messages.single()
+                // Response.status may defer to buildResponse's default. Assert the actual wire
+                // status instead of requiring an explicit internal override.
+                assertEquals("RTSP/1.0", framed.method)
+                assertEquals("200", framed.path)
+                assertEquals("OK", framed.protocol)
+                val decoded = BplistCodec.decode(framed.body) as Map<*, *>
+                assertEquals(100L, decoded["networkTimeSecs"])
+                assertEquals(fraction shl 32, decoded["networkTimeFrac"])
+            } finally { session.close() }
+        }
     }
 
     @Test
@@ -256,6 +281,91 @@ class BufferedAudioSessionTest {
         } finally { old.close(); replacement.close() }
     }
 
+    @Test fun ordinaryCallbackBufferedTeardownBindsTheRetiredGenerationImmediately() {
+        lateinit var engine: CarPlayMediaEngine
+        lateinit var owner: AirPlaySession
+        engine = CarPlayMediaEngine(object : MediaSink {
+            override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
+                if (id.type != 100) return
+                engine.onTeardown(owner, 103)
+                assertTrue(!bufferedRegistrations(engine).containsKey(owner))
+                val barrier = engine.javaClass.getDeclaredField("bufferedTransition").apply { isAccessible = true }.get(engine)
+                assertNotNull("Retirement must reserve the detached generation before deferral", barrier)
+                assertNull(engine.onBufferedAudio(owner, validSetup()))
+            }
+        })
+        owner = session(media = engine)
+        try {
+            assertNotNull(engine.onBufferedAudio(owner, validSetup()))
+            ordinaryListener(engine, owner).onStarted(1)
+            assertTrue(!bufferedRegistrations(engine).containsKey(owner))
+            assertNotNull(engine.onBufferedAudio(owner, validSetup()))
+            assertTrue(bufferedRegistrations(engine).containsKey(owner))
+        } finally { owner.close() }
+    }
+
+    @Test fun ordinaryReentrantBufferedSetupDoesNotCloseAcrossTheReverseStreamLock() {
+        val bufferedEntered = CountDownLatch(1)
+        val reenterOrdinary = CountDownLatch(1)
+        val bufferedReturned = CountDownLatch(1)
+        val declined = AtomicBoolean(false)
+        lateinit var engine: CarPlayMediaEngine
+        lateinit var owner: AirPlaySession
+        engine = CarPlayMediaEngine(object : MediaSink {
+            override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
+                if (id.type != 103) return
+                bufferedEntered.countDown()
+                assertTrue(reenterOrdinary.await(5, TimeUnit.SECONDS))
+                engine.onTeardown(owner, 100)
+                bufferedReturned.countDown()
+            }
+            override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
+                if (id.type != 100) return
+                reenterOrdinary.countDown()
+                declined.set(engine.onBufferedAudio(owner, validSetup()) == null)
+            }
+            override fun onAudioStopped(id: AudioStreamId) {
+                val lock = engine.javaClass.getDeclaredField("audioOutputLock").apply { isAccessible = true }.get(engine)
+                assertTrue("Sink close must not hold ordinary output lock", !Thread.holdsLock(lock))
+            }
+        })
+        owner = session(media = engine)
+        val executor = Executors.newSingleThreadExecutor { task -> Thread(task, "audio-lock-regression").apply { isDaemon = true } }
+        var finished = false
+        var socket: Socket? = null
+        try {
+            val setup = engine.onBufferedAudio(owner, validSetup())!!
+            val ordinary = ordinaryListener(engine, owner)
+            socket = Socket("127.0.0.1", setup["dataPort"] as Int)
+            sendFrame(socket, 0, 1024)
+            engine.onBufferedAudioControl(owner, "SETRATE", mapOf("rate" to 1, "rtpTime" to 1024))
+            assertTrue(bufferedEntered.await(5, TimeUnit.SECONDS))
+            executor.submit { ordinary.onStarted(1) }.get(5, TimeUnit.SECONDS)
+            assertTrue(bufferedReturned.await(5, TimeUnit.SECONDS))
+            assertTrue(declined.get())
+            assertTrue("Rejected SETUP must preserve the buffered owner", bufferedRegistrations(engine).containsKey(owner))
+            finished = true
+        } finally {
+            reenterOrdinary.countDown()
+            socket?.close()
+            executor.shutdownNow()
+            // A deliberately regressed implementation can deadlock both daemon workers. Do not
+            // deadlock the test runner as well while reporting the bounded Future/latch failure.
+            if (finished) owner.close()
+        }
+    }
+
+    private fun ordinaryListener(engine: CarPlayMediaEngine, owner: AirPlaySession): AudioStream.Listener {
+        assertNotNull(engine.onAudio(owner, 100, mapOf(
+            "audioType" to "media", "audioFormat" to 0x8000L, "streamConnectionID" to 42L,
+        )))
+        @Suppress("UNCHECKED_CAST")
+        val outputs = engine.javaClass.getDeclaredField("ordinaryAudio").apply { isAccessible = true }
+            .get(engine) as Map<CarPlayMediaEngine.StreamKey, Any>
+        val output = outputs.getValue(CarPlayMediaEngine.StreamKey(owner, 100, "media"))
+        return output.javaClass.getDeclaredField("listener").apply { isAccessible = true }.get(output) as AudioStream.Listener
+    }
+
     private fun sendFrame(socket: Socket, sequence: Int, timestamp: Int) {
         val header = java.nio.ByteBuffer.allocate(12).apply {
             put(0x80.toByte()); put(0x60.toByte()); putShort(sequence.toShort()); putInt(timestamp); putInt(0)
@@ -286,16 +396,12 @@ class BufferedAudioSessionTest {
         AirPlaySession::class.java.getDeclaredMethod("handle", RtspMessage.Request::class.java).apply { isAccessible = true }
             .invoke(session, RtspMessage.Request(method, "rtsp://test", "RTSP/1.0", emptyMap(), body)) as RtspMessage.Response
 
-    private fun session(disabled: Boolean = false, media: AirPlayMediaHandler): AirPlaySession = AirPlaySession(
-        socket = object : Socket() {
-            override fun getRemoteSocketAddress(): SocketAddress = InetSocketAddress(InetAddress.getLoopbackAddress(), 1234)
-        },
+    private fun session(disabled: Boolean = false, media: AirPlayMediaHandler): AirPlaySession = authenticatedTestSession(
         config = AirPlayConfig(
             deviceName = "test", deviceId = "02:00:00:00:00:02", btMac = "02:00:00:00:00:01", sourceVersion = "1.0",
             main = AirPlayDisplayConfig(widthPixels = 800, heightPixels = 480),
             mainBufferedAudio = true, disableAudioOutput = disabled,
         ),
-        identity = AirPlayIdentity.generate(), pairings = PairingStore(), mfi = null,
         listener = object : AirPlaySessionListener {}, media = media,
     )
 }

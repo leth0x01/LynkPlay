@@ -73,6 +73,49 @@ class SettingsBackupServerTest {
     }
 
     @Test
+    fun independentTwoMiBInboundLimitRejectsDeclarationsBeforeImport() {
+        for (length in listOf("2147483647", "2147483648", "2097152", "-1")) {
+            Socket("127.0.0.1", endpoint.port).use { socket ->
+                socket.soTimeout = 3000
+                socket.getOutputStream().write(("POST /b/${endpoint.token}/import HTTP/1.1\r\n" +
+                    "Content-Length: $length\r\n\r\n").toByteArray())
+                assertEquals(-1, runCatching { socket.getInputStream().read() }.getOrDefault(-1))
+            }
+            assertEquals(null, imported.get())
+        }
+        // Above the control-channel 1 MiB body limit, but within backup's independent policy.
+        assertEquals(200, get("/b/${endpoint.token}/import", "POST", ByteArray(1536 * 1024)).first)
+        assertNotNull(imported.get())
+    }
+
+    @Test
+    fun exactTotalBudgetIsAcceptedAndOneByteOverIsNotImported() {
+        val total = 2 * 1024 * 1024
+        fun request(extra: Int): ByteArray {
+            var bodySize = total - 128
+            repeat(4) {
+                val head = "POST /b/${endpoint.token}/import HTTP/1.1\r\nContent-Length: $bodySize\r\n\r\n"
+                bodySize = total - head.toByteArray().size
+            }
+            val head = "POST /b/${endpoint.token}/import HTTP/1.1\r\nContent-Length: ${bodySize + extra}\r\n\r\n".toByteArray()
+            return head + ByteArray(bodySize + extra)
+        }
+        Socket("127.0.0.1", endpoint.port).use { socket ->
+            socket.soTimeout = 5000
+            socket.getOutputStream().write(request(0))
+            assertEquals('H'.code, socket.getInputStream().read())
+        }
+        assertNotNull(imported.get())
+        imported.set(null)
+        Socket("127.0.0.1", endpoint.port).use { socket ->
+            socket.soTimeout = 5000
+            runCatching { socket.getOutputStream().write(request(1)) }
+            assertEquals(-1, runCatching { socket.getInputStream().read() }.getOrDefault(-1))
+        }
+        assertEquals(null, imported.get())
+    }
+
+    @Test
     fun servesThePageOnlyUnderTheTokenPath() {
         val (status, body) = get("/b/${endpoint.token}/")
         assertEquals(200, status)

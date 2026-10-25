@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-import java.net.Socket
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -13,12 +12,10 @@ class IphoneCornerMaskSessionTest {
     private val sample = ByteArray(96) { it.toByte() }
 
     private fun session(native: Boolean, received: MutableList<Pair<ByteArray, Int>>): AirPlaySession =
-        AirPlaySession(
-            socket = Socket(),
+        authenticatedTestSession(
             config = AirPlayConfig("test", "02:00:00:00:00:02", "02:00:00:00:00:01", "366.0",
                 main = AirPlayDisplayConfig(1280, 720, mainDisplayCornerMasks = true,
                     useIphoneCornerMask = native)),
-            identity = AirPlayIdentity.generate(), pairings = PairingStore(), mfi = null,
             listener = object : AirPlaySessionListener {
                 override fun onCornerMask(session: AirPlaySession, png: ByteArray, displayWidth: Int) {
                     received += png to displayWidth

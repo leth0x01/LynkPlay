@@ -179,14 +179,15 @@ class SettingsBackupServer(
     private fun readRequest(input: InputStream): RtspMessage.Request? {
         val buffer = ByteArrayOutputStream()
         val chunk = ByteArray(8192)
-        while (buffer.size() <= MAX_REQUEST) {
+        while (buffer.size() < MAX_REQUEST) {
             val read = try { input.read(chunk) } catch (_: SocketTimeoutException) { break } ?: break
             if (read <= 0) break
             // A browser that tries HTTPS first on a typed address sends a TLS hello. Closing at once
             // lets it fall back to HTTP now, not after the read timeout.
             if (buffer.size() == 0 && chunk[0] == TLS_HANDSHAKE) return null
+            if (read > MAX_REQUEST - buffer.size()) return null
             buffer.write(chunk, 0, read)
-            val parsed = RtspMessage.parseMessages(buffer.toByteArray())
+            val parsed = RtspMessage.parseMessages(buffer.toByteArray(), BACKUP_POLICY, maxMessages = 1)
             if (parsed.messages.isNotEmpty()) return parsed.messages.first()
         }
         return null
@@ -265,6 +266,9 @@ class SettingsBackupServer(
         const val IDLE_TIMEOUT_MILLIS = 10 * 60_000
         private const val ACCEPT_POLL_MILLIS = 250
         private const val MAX_REQUEST = 2 shl 20
+        private val BACKUP_POLICY = RtspMessage.ReceivePolicy(
+            maxHeaderBytes = 32 * 1024, maxBodyBytes = MAX_REQUEST, maxMessageBytes = MAX_REQUEST,
+        )
         const val EXPORT_FILE = "diplay-settings.json"
         const val REPORT_FILE = "diplay-report.txt"
         const val CODE_DIGITS = 6

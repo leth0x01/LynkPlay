@@ -238,6 +238,15 @@ class CarPlayController(
     @Volatile private var phase = Phase.IDLE
     @Volatile private var ch341Host: Ch341UsbHost? = null
     @Volatile private var mfiSession: MfiSession? = null
+    private var mfiGeneration = 0
+    private var wiredGeneration = 0
+    private val pendingMfiCloses = mutableSetOf<MfiSession>()
+    // Narrow resource factories: production defaults retain the real protocol implementations.
+    internal var ncmOpen: (UsbDevice) -> NcmUsbBridge = ::openNcm
+    internal var muxOpen: (Iap2UsbSession) -> Iap2UsbMuxHost = {
+        Iap2UsbMuxHost.open(it, onDiagnostic = ::connectionDiagnostic)
+    }
+    internal var linuxI2cOpen: (String) -> LinuxI2cTransport = { LinuxI2cTransport.open(it) }
     @Volatile private var mux: Iap2UsbMuxHost? = null
     @Volatile private var csm: Iap2Session? = null
     @Volatile private var activeSession: AirPlaySession? = null
@@ -521,9 +530,13 @@ class CarPlayController(
     }
 
     /** Re-runs iPhone discovery/bring-up using the already-open MFi session. */
-    fun reconnectIphone() = synchronized(lifecycleLock) {
-        if (closed) return
-        if (mfiSession == null) {
+    fun reconnectIphone() {
+        val needsMfi = synchronized(lifecycleLock) {
+            if (closed) return
+            mfiSession == null
+        }
+        // Resource retirement can block: none of these paths may inherit lifecycleLock.
+        if (needsMfi) {
             startMfi()
         } else if (config.transport == CarPlayTransport.WIRELESS) {
             restartWireless()
@@ -681,12 +694,22 @@ class CarPlayController(
     }
 
     override fun close() {
-        synchronized(wirelessResourceLock) {
+        val resources = synchronized(wirelessResourceLock) {
             if (closed) return
             closed = true
             // Order cancellation with address-preference commits and generation replacement.
             wirelessGeneration.incrementAndGet()
             dashboardMapOutputVisible = false
+            mfiGeneration++
+            wiredGeneration++
+            // Wireless bootstrap owns its CSM separately; do not steal it from its teardown.
+            val resources = Triple(if (config.transport == CarPlayTransport.WIRED) csm else null,
+                mux, pendingMfiCloses.toList() + listOfNotNull(mfiSession))
+            if (config.transport == CarPlayTransport.WIRED) csm = null
+            mux = null
+            mfiSession = null
+            pendingMfiCloses.clear()
+            resources
         }
         firstTcpWatchdog?.terminate()
         wiredStartWatchdog?.terminate()
@@ -715,16 +738,13 @@ class CarPlayController(
                         closeBestEffort("Wi-Fi scan pause") { wifiScanPause?.close() }
                         wifiScanPause = null
                     } else {
-                        closeBestEffort("CSM") { csm?.close() }
-                        csm = null
+                        closeBestEffort("CSM") { resources.first?.close() }
                     }
-                    closeBestEffort("USBMUX") { mux?.close() }
-                    mux = null
+                    closeBestEffort("USBMUX") { resources.second?.close() }
                     if (config.transport == CarPlayTransport.WIRED) {
                         closeBestEffort("VPN/NCM") { service?.detach() }
                     }
-                    closeBestEffort("MFi") { mfiSession?.close() }
-                    mfiSession = null
+                    resources.third.forEach { session -> closeBestEffort("MFi") { session.close() } }
                     wirelessRuntimeIdentification = null
                     wirelessAirPlayEndpoint = null
                     closeBestEffort("location provider") { locationProvider?.close() }
@@ -901,11 +921,15 @@ class CarPlayController(
     private fun startMfi() {
         if (!hasRequiredUsbService()) return
         availabilityPollGeneration.incrementAndGet()
-        phase = Phase.MFI
+        val generation = synchronized(wirelessResourceLock) {
+            if (closed) return
+            phase = Phase.MFI
+            ++mfiGeneration
+        }
         onStatus(CarPlayStatus.DiscoveringMfi)
         val offlineDirectory = java.io.File(appContext.noBackupFilesDir, LocalMfiAuthenticationClient.DIRECTORY)
         when (config.mfiTarget) {
-            MfiTarget.LOCAL -> openLocalMfi(offlineDirectory)
+            MfiTarget.LOCAL -> openLocalMfi(offlineDirectory, generation)
             MfiTarget.USB_CH341 -> {
                 debugLog("mfi discovery backend=CH341 devices=${config.ch341Devices}")
                 val host = ch341Host ?: Ch341UsbHost(
@@ -920,16 +944,16 @@ class CarPlayController(
             }
             MfiTarget.I2C -> {
                 debugLog("mfi discovery backend=Linux I2C path=${config.linuxI2cPath}")
-                openLinuxMfi()
+                openLinuxMfi(generation)
             }
             MfiTarget.REMOTE -> {
                 debugLog("mfi discovery backend=Remote server=${config.remoteMfiServer.orEmpty()}")
-                openRemoteMfi()
+                openRemoteMfi(generation)
             }
         }
     }
 
-    private fun openLocalMfi(directory: java.io.File) {
+    private fun openLocalMfi(directory: java.io.File, generation: Int) {
         debugLog("mfi discovery backend=LocalOffline remoteFallback=disabled")
         executor.execute {
             try {
@@ -937,19 +961,21 @@ class CarPlayController(
                 val client = LocalMfiAuthenticationClient.load(directory) { size ->
                     debugLog("mfi local signature count=${signatures.incrementAndGet()} digestBytes=$size")
                 }
-                if (closed || phase != Phase.MFI) return@execute
-                mfiSession = MfiSession(client, null)
                 debugLog("mfi local offline ready protocolMajor=${client.protocolMajor()} certificateBytes=${client.readCertificate().size}")
-                onStatus(CarPlayStatus.MfiReady)
-                startPhone()
+                val candidate = MfiSession(client, null)
+                if (!installMfiSession(candidate, generation)) {
+                    candidate.close()
+                    return@execute
+                }
+                finishMfiStartup(candidate, generation)
             } catch (error: Throwable) {
                 // A broken local identity must fail closed rather than silently use the helper.
-                fail(error)
+                if (isCurrentMfi(generation, discoveryOnly = false)) fail(error)
             }
         }
     }
 
-    private fun openRemoteMfi() {
+    private fun openRemoteMfi(generation: Int) {
         executor.execute {
             try {
                 val client = RemoteMfiAuthenticationClient(
@@ -958,16 +984,18 @@ class CarPlayController(
                 )
                 client.reset()
                 val protocolMajor = client.protocolMajor()
-                if (closed || phase != Phase.MFI) return@execute
-                mfiSession = MfiSession(client, null)
+                val candidate = MfiSession(client, null)
+                if (!installMfiSession(candidate, generation)) {
+                    candidate.close()
+                    return@execute
+                }
                 debugLog(
                     "mfi remote service ready server=${config.remoteMfiServer} " +
                         "protocolMajor=$protocolMajor",
                 )
-                onStatus(CarPlayStatus.MfiReady)
-                startPhone()
+                finishMfiStartup(candidate, generation)
             } catch (error: Throwable) {
-                fail(error)
+                if (isCurrentMfi(generation, discoveryOnly = false)) fail(error)
             }
         }
     }
@@ -995,24 +1023,27 @@ class CarPlayController(
         debugLog("mfi CH341 not listed by Android; USB devices=[$listed]")
     }
 
-    private fun openLinuxMfi() {
+    private fun openLinuxMfi(generation: Int = synchronized(wirelessResourceLock) { mfiGeneration }) {
         executor.execute {
             try {
-                val transport = LinuxI2cTransport.open(config.linuxI2cPath!!)
-                try {
-                    mfiSession = MfiSession(MfiRuntime.scan(transport), transport)
-                    debugLog("mfi Linux I2C coprocessor ready path=${config.linuxI2cPath}")
-                    onStatus(CarPlayStatus.MfiReady)
-                    startPhone()
+                val transport = linuxI2cOpen(config.linuxI2cPath!!)
+                val candidate = try {
+                    MfiSession(MfiRuntime.scan(transport), transport)
                 } catch (error: Throwable) {
-                    transport.close()
+                    try { transport.close() } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
                     throw error
                 }
+                if (!installMfiSession(candidate, generation)) {
+                    candidate.close()
+                    return@execute
+                }
+                debugLog("mfi Linux I2C coprocessor ready path=${config.linuxI2cPath}")
+                finishMfiStartup(candidate, generation)
             } catch (error: MfiCoprocessorNotFoundException) {
                 debugLog("mfi Linux discovery failed: ${error.message}")
-                waitForMfi()
+                waitForMfi(generation)
             } catch (error: Throwable) {
-                fail(error)
+                if (isCurrentMfi(generation, discoveryOnly = false)) fail(error)
             }
         }
     }
@@ -1079,14 +1110,16 @@ class CarPlayController(
     }
 
     private fun openCh341(device: UsbDevice) {
+        val generation = synchronized(wirelessResourceLock) { mfiGeneration }
         ch341Host!!.openAsync(device, executor) { result ->
             when (result) {
                 is Ch341UsbHost.OpenResult.Connected -> {
                     val session: Ch341UsbSession = result.session
-                    if (closed || phase != Phase.MFI) {
+                    if (!isCurrentMfi(generation)) {
                         session.close()
                         return@openAsync
                     }
+                    var ownedLocally = true
                     try {
                         val transport = Ch341I2cTransport(session)
                         config.ch341MfiResetGpio?.let { gpio ->
@@ -1107,22 +1140,23 @@ class CarPlayController(
                             "mfi coprocessor address=0x${selected.address7Bit.toString(16)} " +
                                 "protocolMajor=${selected.protocolMajor()}",
                         )
-                        mfiSession = MfiSession(selected, session)
+                        val candidate = MfiSession(selected, session)
+                        if (!installMfiSession(candidate, generation)) return@openAsync
+                        ownedLocally = false
                         debugLog("mfi CH341 session ready")
-                        onStatus(CarPlayStatus.MfiReady)
-                        startPhone()
+                        finishMfiStartup(candidate, generation)
                     } catch (error: MfiCoprocessorNotFoundException) {
                         debugLog("mfi CH341 discovery failed: ${error.message}")
                         Log.w(IphoneCarPlayConfiguration.TAG, error.message ?: "MFi discovery failed")
-                        session.close()
-                        waitForMfi()
+                        waitForMfi(generation)
                     } catch (error: Throwable) {
-                        session.close()
-                        fail(error)
+                        if (isCurrentMfi(generation, discoveryOnly = false)) fail(error)
+                    } finally {
+                        if (ownedLocally) closeBestEffort("uninstalled CH341") { session.close() }
                     }
                 }
-                is Ch341UsbHost.OpenResult.Failed -> when (result.error) {
-                    is I2cTransportException.DeviceUnavailable -> waitForMfi()
+                is Ch341UsbHost.OpenResult.Failed -> if (isCurrentMfi(generation)) when (result.error) {
+                    is I2cTransportException.DeviceUnavailable -> waitForMfi(generation)
                     else -> fail(result.error)
                 }
             }
@@ -1206,19 +1240,21 @@ class CarPlayController(
         return MfiAuthenticationClient(transport, alternative.key)
     }
 
-    private fun waitForMfi() {
-        if (closed || phase != Phase.MFI) return
+    private fun waitForMfi(generation: Int = synchronized(wirelessResourceLock) { mfiGeneration }) {
+        if (!isCurrentMfi(generation)) return
         onStatus(CarPlayStatus.WaitingForMfi)
         scheduleAvailabilityPoll(Phase.MFI) {
+            if (!isCurrentMfi(generation)) return@scheduleAvailabilityPoll
             when (config.mfiTarget) {
                 MfiTarget.USB_CH341 -> ch341Host?.let(::checkCh341Mfi)
-                MfiTarget.I2C -> openLinuxMfi()
+                MfiTarget.I2C -> openLinuxMfi(generation)
                 MfiTarget.REMOTE, MfiTarget.LOCAL -> Unit
             }
         }
     }
 
-    private fun startPhone() {
+    private fun startPhone(startup: Pair<MfiSession, Int>) {
+        if (closed) return
         if (config.locationReportingEnabled) {
             val started = try {
                 locationProvider?.start() == true
@@ -1233,15 +1269,20 @@ class CarPlayController(
             debugLog("location provider prewarmed=$started")
         }
         if (config.transport == CarPlayTransport.WIRELESS) {
-            startWireless()
+            startWireless(startup = startup)
         } else {
-            startIphone()
+            startIphone(startup)
         }
     }
 
-    private fun startWireless(expectedGeneration: Int? = null) {
+    // Called only while wirelessResourceLock is held, at the actual phase commit point.
+    private fun acceptsMfiStartup(startup: Pair<MfiSession, Int>?): Boolean =
+        startup == null || (phase == Phase.MFI && mfiSession === startup.first && mfiGeneration == startup.second)
+
+    private fun startWireless(expectedGeneration: Int? = null, startup: Pair<MfiSession, Int>? = null) {
         val generation = synchronized(wirelessResourceLock) {
-            if (closed || expectedGeneration != null && expectedGeneration != wirelessGeneration.get()) return
+            if (closed || !acceptsMfiStartup(startup) ||
+                expectedGeneration != null && expectedGeneration != wirelessGeneration.get()) return
             wirelessFailureReported.set(false)
             diagnosticRun.incrementAndGet()
             availabilityPollGeneration.incrementAndGet()
@@ -1250,10 +1291,9 @@ class CarPlayController(
             wirelessTunnelReady.set(false)
             wirelessActiveReported.set(false)
             wirelessHandoffFellBack.set(false)
-            val next = wirelessGeneration.incrementAndGet()
-            onStatus(CarPlayStatus.StartingHotspot, next)
-            next
+            wirelessGeneration.incrementAndGet()
         }
+        onStatus(CarPlayStatus.StartingHotspot, generation)
         executor.execute { runWireless(generation) }
     }
 
@@ -1898,14 +1938,25 @@ class CarPlayController(
         if (activeSocket != null) closeBestEffort("wireless Bluetooth socket") { activeSocket.close() }
     }
 
-    private fun startIphone() {
-        diagnosticRun.incrementAndGet()
-        availabilityPollGeneration.incrementAndGet()
-        permissionPollGeneration++
-        usbAdbGrantAttempts.clear()
-        pendingUsbAdbGrants.clear()
-        phase = Phase.IPHONE
-        reenumerationAttempts = 0
+    private fun startIphone(startup: Pair<MfiSession, Int>? = null) {
+        val (retired, generation) = synchronized(wirelessResourceLock) {
+            if (closed || !acceptsMfiStartup(startup)) return
+            wiredGeneration++
+            phase = Phase.IPHONE
+            ((csm to mux).also { csm = null; mux = null }) to wiredGeneration
+        }
+        closeBestEffort("previous wired CSM") { retired.first?.close() }
+        closeBestEffort("previous wired USBMUX") { retired.second?.close() }
+        synchronized(wirelessResourceLock) {
+            // close/reconnect may have won while retirement was blocked.
+            if (closed || generation != wiredGeneration || phase != Phase.IPHONE) return
+            diagnosticRun.incrementAndGet()
+            availabilityPollGeneration.incrementAndGet()
+            permissionPollGeneration++
+            usbAdbGrantAttempts.clear()
+            pendingUsbAdbGrants.clear()
+            reenumerationAttempts = 0
+        }
         onStatus(CarPlayStatus.DiscoveringIphone)
         checkIphoneAvailability()
     }
@@ -2177,26 +2228,56 @@ class CarPlayController(
     }
 
     private fun openDataPaths(device: UsbDevice) {
-        phase = Phase.DATAPATHS
+        val generation = synchronized(wirelessResourceLock) {
+            if (closed) return
+            phase = Phase.DATAPATHS
+            ++wiredGeneration
+        }
         wiredDeviceName = device.deviceName
         debugLog("wired opening iPhone USB data paths")
         onStatus(CarPlayStatus.SelectingConfiguration)
         onStatus(CarPlayStatus.OpeningDataPaths)
         iphoneHost.openIap2UsbSessionAsync(device, executor) { result ->
             when (result) {
-                is IphoneUsbHost.Iap2SessionResult.Connected -> {
-                    try {
-                        val ncm = openNcm(device)
-                        runStack(result.session, ncm)
-                    } catch (error: Throwable) {
-                        result.session.close()
-                        fail(error)
-                    }
-                }
-                is IphoneUsbHost.Iap2SessionResult.Failed -> fail(result.error)
+                is IphoneUsbHost.Iap2SessionResult.Connected ->
+                    onUsbConnected(result.session, device, generation)
+                is IphoneUsbHost.Iap2SessionResult.Failed -> if (isCurrentWired(generation)) fail(result.error)
             }
         }
     }
+
+    /** Connected transfers ownership here, including cancellation and NCM-open failure. */
+    private fun onUsbConnected(session: Iap2UsbSession, device: UsbDevice, generation: Int) {
+        if (!isCurrentWired(generation)) {
+            closeBestEffort("late USB") { session.close() }
+            return
+        }
+        val ncm = try {
+            ncmOpen(device)
+        } catch (error: Throwable) {
+            closeBestEffort("USB after NCM open failure") { session.close() }
+            if (isCurrentWired(generation)) fail(error)
+            return
+        }
+        // runStack consumes both arguments; never close the original USB pipe after this call.
+        runStack(session, ncm, generation)
+    }
+
+    private fun isCurrentWired(generation: Int): Boolean = synchronized(wirelessResourceLock) {
+        !closed && generation == wiredGeneration
+    }
+
+    private fun installWiredMux(candidate: Iap2UsbMuxHost, generation: Int): Boolean =
+        synchronized(wirelessResourceLock) {
+            if (closed || generation != wiredGeneration || mux != null) false
+            else { mux = candidate; true }
+        }
+
+    private fun installWiredCsm(candidate: Iap2Session, generation: Int): Boolean =
+        synchronized(wirelessResourceLock) {
+            if (closed || generation != wiredGeneration || csm != null) false
+            else { csm = candidate; true }
+        }
 
     private fun openNcm(device: UsbDevice): NcmUsbBridge {
         val configuration = IphoneCarPlayConfiguration.find(device)
@@ -2216,13 +2297,21 @@ class CarPlayController(
         return NcmUsbBridge.open(connection, function, onDiagnostic = ::connectionDiagnostic)
     }
 
-    private fun runStack(usbSession: Iap2UsbSession, ncm: NcmUsbBridge) {
-        phase = Phase.CONTROL
+    private fun runStack(usbSession: Iap2UsbSession, ncm: NcmUsbBridge, generation: Int) {
+        var usbOwnedLocally = true
         var ncmOwnedLocally = true
         try {
-            if (closed) return
-            val mux = Iap2UsbMuxHost.open(usbSession, onDiagnostic = ::connectionDiagnostic)
-            this.mux = mux
+            synchronized(wirelessResourceLock) {
+                if (closed || generation != wiredGeneration) return
+                phase = Phase.CONTROL
+            }
+            // Default arguments are valid; open consumes the pipe even when the handshake fails.
+            usbOwnedLocally = false
+            val mux = muxOpen(usbSession)
+            if (!installWiredMux(mux, generation)) {
+                mux.close()
+                return
+            }
             debugLog("wired USBMUX host opened")
             onStatus(CarPlayStatus.Pairing)
             val pairingClient = LockdownPairingClient(mux)
@@ -2331,7 +2420,10 @@ class CarPlayController(
                 onTrace = ::debugLog,
                 onArtwork = ::onArtworkTransfer,
             )
-            this.csm = csm
+            if (!installWiredCsm(csm, generation)) {
+                csm.close()
+                return
+            }
             debugLog("wired iAP2 CSM channel opened")
 
             val ncmHostMac = ncm.hostMac ?: config.hostMac
@@ -2407,10 +2499,11 @@ class CarPlayController(
         } catch (error: Throwable) {
             debugLog("wired bring-up failed", error)
             if (!ncmOwnedLocally) vpnService?.detach()
-            fail(error)
+            if (isCurrentWired(generation)) fail(error)
         } finally {
             wiredStartWatchdog?.terminate()
-            if (ncmOwnedLocally) ncm.close()
+            if (usbOwnedLocally) closeBestEffort("unconsumed USB") { usbSession.close() }
+            if (ncmOwnedLocally) closeBestEffort("unconsumed NCM") { ncm.close() }
         }
     }
 
@@ -2998,17 +3091,40 @@ class CarPlayController(
         ch341PermissionCloseable = null
     }
 
+    private fun finishMfiStartup(candidate: MfiSession, generation: Int) {
+        val current = synchronized(wirelessResourceLock) {
+            !closed && generation == mfiGeneration && mfiSession === candidate
+        }
+        if (!current) return
+        onStatus(CarPlayStatus.MfiReady)
+        startPhone(candidate to generation)
+    }
+
+    private fun isCurrentMfi(generation: Int, discoveryOnly: Boolean = true): Boolean =
+        synchronized(wirelessResourceLock) {
+            !closed && (!discoveryOnly || phase == Phase.MFI) && generation == mfiGeneration
+        }
+
+    /** On false, the caller still owns the candidate and must close it outside the lock. */
+    private fun installMfiSession(candidate: MfiSession, generation: Int): Boolean =
+        synchronized(wirelessResourceLock) {
+            if (closed || phase != Phase.MFI || generation != mfiGeneration || mfiSession != null) false
+            else { mfiSession = candidate; true }
+        }
+
     private fun closeMfiSession() {
-        val session = mfiSession
-        mfiSession = null
-        if (session != null) {
-            executor.execute {
-                try {
-                    session.close()
-                } catch (_: Exception) {
-                    // Best effort.
-                }
-            }
+        val session = synchronized(wirelessResourceLock) {
+            mfiGeneration++
+            mfiSession?.also { pendingMfiCloses.add(it); mfiSession = null }
+        } ?: return
+        val cleanup = Runnable {
+            val owned = synchronized(wirelessResourceLock) { pendingMfiCloses.remove(session) }
+            if (owned) closeBestEffort("MFi") { session.close() }
+        }
+        try {
+            executor.execute(cleanup)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            cleanup.run()
         }
     }
 

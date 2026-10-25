@@ -1,13 +1,17 @@
 package com.shilapi.xcertplay.airplay
 
 import java.io.Closeable
-import java.net.Socket
 import java.math.BigInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], manifest = Config.NONE)
 class CarPlayMediaEngineTest {
     @Test
     fun streamConnectionIdUsesUnsignedDecimalForHkdfSalt() {
@@ -84,8 +88,7 @@ class CarPlayMediaEngineTest {
         }
     }
 
-    private fun testSession(videoInCar: Boolean = false): AirPlaySession = AirPlaySession(
-        socket = Socket(),
+    private fun testSession(videoInCar: Boolean = false): AirPlaySession = authenticatedTestSession(
         config = AirPlayConfig(
             deviceName = "test",
             deviceId = "02:00:00:00:00:02",
@@ -94,9 +97,6 @@ class CarPlayMediaEngineTest {
             main = AirPlayDisplayConfig(widthPixels = 800, heightPixels = 480),
             videoInCar = videoInCar,
         ),
-        identity = AirPlayIdentity.generate(),
-        pairings = PairingStore(),
-        mfi = null,
         listener = object : AirPlaySessionListener {},
         media = object : AirPlayMediaHandler {},
     )

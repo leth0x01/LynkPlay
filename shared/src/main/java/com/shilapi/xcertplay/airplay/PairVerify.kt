@@ -16,31 +16,61 @@ class PairVerify(
     private var clientEphemeralPublicKey: ByteArray? = null
     private var sharedSecret: ByteArray? = null
     private var encryptionKey: ByteArray? = null
-    private var keys: ControlKeys? = null
-    private var verified = false
-    private var controllerId: String? = null
+    private enum class Phase { EMPTY, WAIT_M3, PENDING, COMMITTED }
+    private data class Result(val secret: ByteArray, val controllerId: String, val keys: ControlKeys)
+    private var phase = Phase.EMPTY
+    private var pending: Result? = null
+    private var committed: Result? = null
 
-    val isVerified: Boolean get() = verified
-    val verifiedControllerId: String? get() = controllerId
-    val controlKeys: ControlKeys? get() = keys
-    val shared: ByteArray? get() = sharedSecret
+    val isVerified: Boolean get() = committed != null
+    val verifiedControllerId: String? get() = committed?.controllerId
+    val controlKeys: ControlKeys? get() = committed?.keys?.copyKeys()
+    val shared: ByteArray? get() = committed?.secret?.copyOf()
+
+    /** Only the session may install these keys, after flushing the plaintext M4. */
+    internal val pendingControlKeys: ControlKeys? get() = pending?.keys?.copyKeys()
+
+    internal fun commitAuthentication() {
+        check(phase == Phase.PENDING && pending != null)
+        committed = pending
+        pending = null
+        clearEphemeral()
+        phase = Phase.COMMITTED
+    }
+
+    internal fun clear() {
+        pending = null
+        committed = null
+        clearEphemeral()
+        phase = Phase.EMPTY
+    }
+
+    private fun clearEphemeral() {
+        sharedSecret = null
+        encryptionKey = null
+        ephemeralPublicKey = null
+        clientEphemeralPublicKey = null
+    }
+
+    private fun ControlKeys.copyKeys() = ControlKeys(readKey.copyOf(), writeKey.copyOf())
 
     fun handle(body: ByteArray): ByteArray {
-        val tlv = Tlv8Codec.decode(body)
-        val state = tlv[TYPE_STATE]?.firstOrNull()?.toInt()?.and(0xff)
+        var state = 0
         return try {
+            val tlv = decodeCompleteTlv(body)
+            state = tlv[TYPE_STATE]?.singleOrNull()?.toInt()?.and(0xff) ?: 0
             when (state) {
-                1 -> m2(tlv)
-                3 -> m4(tlv)
-                else -> err(state ?: 0)
+                1 -> { clear(); m2(tlv) }
+                3 -> if (phase == Phase.WAIT_M3) m4(tlv) else err(4)
+                else -> err(state)
             }
         } catch (_: Exception) {
-            err(state ?: 0)
+            err(state)
         }
     }
 
     private fun m2(tlv: Map<Int, ByteArray>): ByteArray {
-        val clientEphemeralPublicKey = tlv[TYPE_PUBLIC_KEY] ?: return err(2)
+        val clientEphemeralPublicKey = tlv[TYPE_PUBLIC_KEY]?.takeIf { it.size == 32 } ?: return err(2)
         val pair = AirPlayCrypto.x25519Generate()
         ephemeralPublicKey = pair.publicKey
         this.clientEphemeralPublicKey = clientEphemeralPublicKey
@@ -62,6 +92,7 @@ class PairVerify(
             ),
         )
         val sealed = AirPlayCrypto.chachaSeal(encryptionKey, AirPlayCrypto.nonceLabel(MSG02), sub)
+        phase = Phase.WAIT_M3
         return Tlv8Codec.encode(
             listOf(
                 Tlv8Item(TYPE_STATE, byteArrayOf(2)),
@@ -84,7 +115,7 @@ class PairVerify(
             return err(4)
         }
 
-        val sub = Tlv8Codec.decode(AirPlayCrypto.chachaOpen(encryptionKey, AirPlayCrypto.nonceLabel(MSG03), encrypted))
+        val sub = decodeCompleteTlv(AirPlayCrypto.chachaOpen(encryptionKey, AirPlayCrypto.nonceLabel(MSG03), encrypted))
         val controllerId = sub[TYPE_IDENTIFIER]
         val controllerSignature = sub[TYPE_SIGNATURE]
         if (controllerId == null || controllerSignature == null) return err(4)
@@ -95,18 +126,34 @@ class PairVerify(
 
         val readKey = AirPlayCrypto.hkdfSha512(shared, CONTROL_SALT.asciiBytes(), CONTROL_WRITE_KEY_INFO.asciiBytes())
         val writeKey = AirPlayCrypto.hkdfSha512(shared, CONTROL_SALT.asciiBytes(), CONTROL_READ_KEY_INFO.asciiBytes())
-        keys = ControlKeys(readKey, writeKey)
-        verified = true
-        this.controllerId = controllerId.toString(Charsets.UTF_8)
+        pending = Result(shared.copyOf(), controllerId.toString(Charsets.UTF_8), ControlKeys(readKey, writeKey))
+        phase = Phase.PENDING
         return Tlv8Codec.encode(listOf(Tlv8Item(TYPE_STATE, byteArrayOf(4))))
     }
 
-    private fun err(state: Int): ByteArray = Tlv8Codec.encode(
-        listOf(
-            Tlv8Item(TYPE_STATE, byteArrayOf(state.toByte())),
-            Tlv8Item(TYPE_ERROR, byteArrayOf(ERROR_AUTHENTICATION.toByte())),
-        ),
-    )
+    // The generic codec permits a truncated tail. A handshake must reject it, not authenticate
+    // the valid prefix and silently ignore malformed input.
+    private fun decodeCompleteTlv(bytes: ByteArray): Map<Int, ByteArray> {
+        var offset = 0
+        while (offset < bytes.size) {
+            require(bytes.size - offset >= 2) { "Truncated pairing TLV header" }
+            val length = bytes[offset + 1].toInt() and 0xff
+            offset += 2
+            require(length <= bytes.size - offset) { "Truncated pairing TLV value" }
+            offset += length
+        }
+        return Tlv8Codec.decode(bytes)
+    }
+
+    private fun err(state: Int): ByteArray {
+        clear()
+        return Tlv8Codec.encode(
+            listOf(
+                Tlv8Item(TYPE_STATE, byteArrayOf(state.toByte())),
+                Tlv8Item(TYPE_ERROR, byteArrayOf(ERROR_AUTHENTICATION.toByte())),
+            ),
+        )
+    }
 
     private companion object {
         const val TYPE_IDENTIFIER = 0x01

@@ -26,6 +26,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Hosts the AirPlay TCP listener for both NCM/VPN and local-only Wi-Fi transports.
@@ -60,6 +62,21 @@ class CarPlayVpnService : VpnService() {
     private val active = AtomicBoolean(false)
     private val sessionsLock = Any()
     private val sessions = mutableSetOf<AirPlaySession>()
+    private val deadlineTimer = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "airplay-deadlines").apply { isDaemon = true }
+    }.apply {
+        scheduleWithFixedDelay({ checkSessionDeadlines() }, 250, 250, TimeUnit.MILLISECONDS)
+    }
+
+    internal fun checkSessionDeadlines(now: Long = System.nanoTime()) {
+        val snapshot = synchronized(sessionsLock) { sessions.toList() }
+        snapshot.forEach { session ->
+            try { session.checkReceiveDeadline(now) } catch (error: Exception) {
+                Log.w(TAG, "AirPlay deadline close failed", error)
+                if (session.isClosed) removeSession(session)
+            }
+        }
+    }
     @Volatile private var attachment: AirPlayAttachment? = null
     private var serverSocket: ServerSocket? = null
     private var additionalServers: List<ServerSocket> = emptyList()
@@ -183,6 +200,7 @@ class CarPlayVpnService : VpnService() {
     fun boundPort(): Int? = attachment?.config?.port
 
     override fun onDestroy() {
+        deadlineTimer.shutdownNow()
         detach()
         super.onDestroy()
     }
@@ -257,6 +275,8 @@ class CarPlayVpnService : VpnService() {
                 val socket: Socket = server.accept()
                 val acceptedAtNanos = System.nanoTime()
                 Log.i(TAG, "airplay connection accepted from ${socket.remoteSocketAddress}")
+                var starting: AirPlaySession? = null
+                try {
                 socket.tcpNoDelay = true
                 socket.keepAlive = true
                 socket.setSoLinger(true, 0)
@@ -271,6 +291,11 @@ class CarPlayVpnService : VpnService() {
                         socket.close()
                         return
                     }
+                    // All listeners enter through this monitor, before construction or callbacks.
+                    if (synchronized(sessionsLock) { sessions.size >= 8 }) {
+                        socket.close()
+                        return@synchronized null
+                    }
                     val internalPeer = isInternalAirPlayPeer(socket.inetAddress, socket.localAddress)
                     current.listenerIdentity?.let { owner ->
                         current.listener.onTcpAccepted(AirPlayTcpAccepted(
@@ -280,6 +305,11 @@ class CarPlayVpnService : VpnService() {
                     runCatching { current.listener.onDebugLog(
                         "airplay TCP accepted family=${if (socket.inetAddress is Inet6Address) "IPv6" else "IPv4"}",
                     ) }
+                    // A listener may synchronously detach while handling acceptance.
+                    if (!active.get() || generation != attachGeneration) {
+                        socket.close()
+                        return@synchronized null
+                    }
                     AirPlaySession(
                         socket = socket,
                         config = current.config,
@@ -309,9 +339,20 @@ class CarPlayVpnService : VpnService() {
                             }
                         },
                         media = current.media,
+                        acceptedAtNanos = acceptedAtNanos,
                     ).also(::addSession)
-                }
+                } ?: continue
+                starting = session
                 session.start()
+                } catch (error: Exception) {
+                    try { starting?.close() } catch (closeError: Exception) {
+                        Log.w(TAG, "AirPlay startup cleanup failed", closeError)
+                    } finally {
+                        removeSession(starting)
+                        try { socket.close() } catch (_: Exception) { }
+                    }
+                    Log.w(TAG, "AirPlay session startup failed", error)
+                }
             }
         } catch (error: IOException) {
             if (active.get()) {
@@ -330,15 +371,15 @@ class CarPlayVpnService : VpnService() {
     }
 
     private fun closeSessionsLocked() {
-        synchronized(sessionsLock) {
-            sessions.toList().forEach { session ->
-                try {
-                    session.close()
-                } catch (error: Exception) {
-                    Log.w(TAG, "AirPlay session replacement failed", error)
-                }
+        val closing = synchronized(sessionsLock) {
+            sessions.toList().also { sessions.clear() }
+        }
+        closing.forEach { session ->
+            try {
+                session.close()
+            } catch (error: Exception) {
+                Log.w(TAG, "AirPlay session replacement failed", error)
             }
-            sessions.clear()
         }
     }
 

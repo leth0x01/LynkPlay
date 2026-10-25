@@ -26,6 +26,8 @@ android {
         unitTests.isIncludeAndroidResources = true
         // The UI suite covers several SDKs and locale-specific resource sandboxes.
         unitTests.all {
+            // Robolectric API 36 shared memory needs the same JDK export as the Home suite.
+            it.jvmArgs("--add-exports=java.base/jdk.internal.access=ALL-UNNAMED")
             it.maxHeapSize = "4g"
             // Robolectric 的多版本资源与 Native 截图会累积，分批重启以控制完整测试的内存。
             it.forkEvery = 50

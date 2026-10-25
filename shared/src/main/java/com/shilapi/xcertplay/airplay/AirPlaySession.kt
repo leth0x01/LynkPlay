@@ -76,10 +76,11 @@ class AirPlaySession(
     private val mfi: MfiAuthenticator?,
     private val listener: AirPlaySessionListener,
     private val media: AirPlayMediaHandler,
+    private val acceptedAtNanos: Long = System.nanoTime(),
 ) : Closeable {
     internal val pairSetup = PairSetup(identity, pairings)
     internal val pairVerify = PairVerify(identity, pairings)
-    internal var cipher: ControlCipher? = null
+    @Volatile internal var cipher: ControlCipher? = null
     internal var encBuf = ByteArray(0)
     internal var deviceBtMac = ""
     internal val activeStreams = linkedSetOf<Int>()
@@ -90,6 +91,8 @@ class AirPlaySession(
     private var clusterStreamSetups = 0
     @Volatile private var mainScreenToken: Any? = null
 
+    // Publication/revocation shares one lock: a late M4 can never resurrect a closed session.
+    private val authenticationLock = Any()
     private val closed = AtomicBoolean(false)
     internal val isClosed: Boolean get() = closed.get()
     private val notified = AtomicBoolean(false)
@@ -104,6 +107,16 @@ class AirPlaySession(
     private var keepAliveSocket: DatagramSocket? = null
     private var keepAliveThread: Thread? = null
     private val eventWriteLock = Any()
+    private val eventLifecycleLock = Any()
+    private val controlReceive = RtspMessage.ReceiveBudget()
+    private val eventReceive = RtspMessage.ReceiveBudget()
+
+    /** Invoked by the service timer; only committed M4 authentication removes the handshake deadline. */
+    fun checkReceiveDeadline(now: Long = System.nanoTime()) {
+        if ((!isAuthenticated && now - acceptedAtNanos >= 60_000_000_000L) ||
+            controlReceive.expired(now) || eventReceive.expired(now)) close()
+    }
+
     private val eventThreads = CopyOnWriteArrayList<Thread>()
 
     val host: String = socket.inetAddress?.hostAddress ?: ""
@@ -111,8 +124,15 @@ class AirPlaySession(
     private val peerAddress: InetAddress? = socket.inetAddress
     internal val remoteAddress: InetAddress?
         get() = (socket.remoteSocketAddress as? InetSocketAddress)?.address
-    val controllerId: String? get() = pairVerify.verifiedControllerId
-    val sharedSecret: ByteArray? get() = pairVerify.shared?.copyOf()
+    val isAuthenticated: Boolean get() = synchronized(authenticationLock) {
+        !closed.get() && cipher != null && pairVerify.isVerified
+    }
+    val controllerId: String? get() = synchronized(authenticationLock) {
+        if (isAuthenticated) pairVerify.verifiedControllerId else null
+    }
+    val sharedSecret: ByteArray? get() = synchronized(authenticationLock) {
+        if (isAuthenticated) pairVerify.shared else null
+    }
     val videoInCar: Boolean get() = config.videoInCar
     private val videoPlaybackAvailability = VideoPlaybackAvailability { allowed ->
         sendCommand(
@@ -134,14 +154,18 @@ class AirPlaySession(
     internal fun logTrace(message: String) = trace(message)
 
     fun start() {
-        Thread(::runControl, "airplay-control").apply {
+        Thread({ try { runControl() } finally { close() } }, "airplay-control").apply {
             isDaemon = true
             start()
         }
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        synchronized(authenticationLock) {
+            if (!closed.compareAndSet(false, true)) return
+            pairVerify.clear()
+            cipher = null
+        }
         mainScreenToken = null
         clearClusterContent()
         safeClose(socket)
@@ -150,8 +174,11 @@ class AirPlaySession(
         } catch (error: Exception) {
             Log.w(TAG, "airplay media stream teardown failed", error)
         }
-        teardown()
-        if (notified.compareAndSet(false, true)) listener.onSessionEnded(this)
+        try {
+            teardown()
+        } finally {
+            if (notified.compareAndSet(false, true)) listener.onSessionEnded(this)
+        }
     }
 
     /** Stable identity of the usable primary screen; replaced on SETUP, absent after teardown/close. */
@@ -297,6 +324,7 @@ class AirPlaySession(
      * with X-Apple-StreamID and {params: {data: bplist(message)}}.
      */
     fun sendRemoteControlMessage(streamId: Long, message: Map<String, Any?>): Boolean = synchronized(eventWriteLock) {
+        if (!isAuthenticated) return false
         sendCommandLocked(
             linkedMapOf("params" to linkedMapOf("data" to BplistCodec.encode(message))),
             "X-Apple-StreamID: $streamId\r\n",
@@ -311,6 +339,7 @@ class AirPlaySession(
         videoPlaybackAvailability.setDesired(allowed)
 
     private fun sendCommandLocked(command: Map<String, Any?>, extraHeaders: String = ""): Boolean {
+        if (!isAuthenticated) return false
         val mediaHid = command["type"] == "hidSendReport" && command["uuid"] == AirPlayHid.MEDIA_HID_UID.toString(16)
         val socket = eventSocket
         val cipher = eventCipher
@@ -472,7 +501,7 @@ class AirPlaySession(
                 var plaintext = buffer.copyOf(count)
                 val activeCipher = cipher
                 if (activeCipher != null) {
-                    encBuf += plaintext
+                    encBuf = controlReceive.appendEncrypted(encBuf, plaintext)
                     val decrypted = try {
                         activeCipher.decrypt(encBuf)
                     } catch (error: Exception) {
@@ -481,12 +510,19 @@ class AirPlaySession(
                         break
                     }
                     encBuf = decrypted.rest
+                    require(encBuf.size < 65_553) { "invalid encrypted remainder" }
                     plaintext = decrypted.data
                 }
-                accumulated += plaintext
-                val parsed = RtspMessage.parseMessages(accumulated)
-                accumulated = parsed.rest
-                for (request in parsed.messages) {
+                accumulated = controlReceive.append(accumulated, plaintext)
+                while (!closed.get()) {
+                    // Do not inspect the raw tail: a successful M3 may be followed by ciphertext.
+                    val parsed = RtspMessage.parseMessages(accumulated, maxMessages = 1)
+                    if (parsed.messages.isEmpty()) {
+                        controlReceive.update(accumulated, encBuf.isNotEmpty())
+                        break
+                    }
+                    accumulated = parsed.rest
+                    val request = parsed.messages.single()
                     val cseq = request.headers["cseq"] ?: "-"
                     val path = request.path.lowercase()
                     val showInDebugOverlay =
@@ -524,15 +560,36 @@ class AirPlaySession(
                     )
                     val wire = RtspMessage.buildResponse(request, response)
                     trace("airplay control tx wireHex=${wire.toHex()}")
-                    output.write(cipher?.encrypt(wire) ?: wire)
-                    if (cipher == null && pairVerify.controlKeys != null) {
-                        val keys = pairVerify.controlKeys!!
-                        cipher = ControlCipher(keys.readKey, keys.writeKey)
+                    if (closed.get()) break
+                    val responseCipher = cipher
+                    output.write(responseCipher?.encrypt(wire) ?: wire)
+                    // M4 MUST reach the wire as plaintext before keys become visible to any API.
+                    output.flush()
+                    val pendingKeys = synchronized(authenticationLock) { pairVerify.pendingControlKeys }
+                    if (responseCipher == null && pendingKeys != null) {
+                        debugLog("airplay control M4 flushed")
+                        val installed = synchronized(authenticationLock) {
+                            if (closed.get()) false else {
+                                cipher = ControlCipher(pendingKeys.readKey, pendingKeys.writeKey)
+                                pairVerify.commitAuthentication()
+                                true
+                            }
+                        }
+                        if (!installed) break
                         debugLog("airplay control encryption enabled")
+                        encBuf = controlReceive.appendEncrypted(encBuf, accumulated)
+                        accumulated = ByteArray(0)
+                        val decrypted = cipher?.decrypt(encBuf) ?: break
+                        encBuf = decrypted.rest
+                        require(encBuf.size < 65_553) { "invalid encrypted remainder" }
+                        accumulated = controlReceive.append(accumulated, decrypted.data)
+                    }
+                    // Only inspect plaintext AFTER the M4 transition, never the original raw tail.
+                    controlReceive.update(accumulated, encBuf.isNotEmpty(), newMessage = true)
+                    if (request.method == "SETUP" && (response.status ?: 200) == 200 && isAuthenticated) {
+                        notifySetupResponseSent()
                     }
                 }
-                output.flush()
-                notifySetupResponseSent()
             }
         } catch (error: Exception) {
             closeReason = "control I/O failed: ${error.message ?: error.javaClass.simpleName}"
@@ -544,6 +601,12 @@ class AirPlaySession(
     }
 
     private fun handle(request: RtspMessage.Request): RtspMessage.Response {
+        val path = request.path.lowercase()
+        val sensitive = request.method in SENSITIVE_METHODS ||
+            (request.method == "POST" && (path.endsWith("/command") || path.endsWith("/feedback")))
+        if ((sensitive && !isAuthenticated) || closed.get()) {
+            return RtspMessage.Response(status = 403, statusText = "Forbidden")
+        }
         when (request.method) {
             "SETUP" -> return handleSetup(request)
             "SET_PARAMETER" -> {
@@ -575,16 +638,23 @@ class AirPlaySession(
             )
         }
 
-        val path = request.path.lowercase()
         return when {
             path.endsWith("/pair-setup") -> RtspMessage.Response(
                 headers = mapOf("Content-Type" to PAIRING_CONTENT_TYPE),
                 body = pairSetup.handle(request.body),
             )
-            path.endsWith("/pair-verify") -> RtspMessage.Response(
-                headers = mapOf("Content-Type" to PAIRING_CONTENT_TYPE),
-                body = pairVerify.handle(request.body),
-            )
+            path.endsWith("/pair-verify") -> {
+                if (isAuthenticated) {
+                    close() // Never rekey a live cipher/media session in place.
+                    RtspMessage.Response(status = 403, statusText = "Forbidden")
+                } else synchronized(authenticationLock) {
+                    if (closed.get()) RtspMessage.Response(status = 403, statusText = "Forbidden")
+                    else RtspMessage.Response(
+                        headers = mapOf("Content-Type" to PAIRING_CONTENT_TYPE),
+                        body = pairVerify.handle(request.body),
+                    )
+                }
+            }
             path.endsWith("/auth-setup") -> {
                 val body = mfi?.let { MfiSapAuthSetup.handle(request.body, it) }
                 if (body == null) RtspMessage.Response(status = 400)
@@ -764,10 +834,11 @@ class AirPlaySession(
     }
 
     private fun handleCommand(request: RtspMessage.Request): RtspMessage.Response {
+        val budget = BplistCodec.DecodeBudget()
         val body = try {
-            asMap(BplistCodec.decode(request.body)) ?: emptyMap()
+            asMap(BplistCodec.decode(request.body, budget)) ?: return RtspMessage.Response(status = 400)
         } catch (_: Exception) {
-            emptyMap<String, Any?>()
+            return RtspMessage.Response(status = 400)
         }
         val type = string(body["type"])
         val params = asMap(body["params"]) ?: emptyMap()
@@ -778,8 +849,12 @@ class AirPlaySession(
         val streamId = request.headers["x-apple-streamid"]?.toLongOrNull()
         val data = params["data"] as? ByteArray
         if (streamId != null && data != null) {
-            runCatching { asMap(BplistCodec.decode(data)) }.getOrNull()
-                ?.let { listener.onRemoteControlMessage(this, streamId, it) }
+            val message = try {
+                asMap(BplistCodec.decode(data, budget)) ?: return RtspMessage.Response(status = 400)
+            } catch (_: Exception) {
+                return RtspMessage.Response(status = 400)
+            }
+            listener.onRemoteControlMessage(this, streamId, message)
             return RtspMessage.Response(status = 200)
         }
         if (type == "requestUI" && string(params["url"]) == VideoInCar.UI_URL) {
@@ -792,10 +867,10 @@ class AirPlaySession(
     }
 
     private fun handleTeardown(request: RtspMessage.Request): RtspMessage.Response {
-        val decodedBody = try {
+        val decodedBody = if (request.body.isEmpty()) null else try {
             BplistCodec.decode(request.body)
         } catch (_: Exception) {
-            null
+            return RtspMessage.Response(status = 400)
         }
         val types = teardownStreamTypes(decodedBody)
 
@@ -852,11 +927,13 @@ class AirPlaySession(
         }
     }
 
-    private fun openEvent(): Int {
-        val server = ServerSocket(0, 50, InetAddress.getByName("::"))
+    private fun openEvent(): Int = synchronized(eventLifecycleLock) {
+        check(!closed.get()) { "session closed" }
+        eventServer?.let { return@synchronized it.localPort }
+        val server = ServerSocket(0, 1, InetAddress.getByName("::"))
         eventServer = server
         spawnEvent("airplay-event-accept") { acceptEvent(server) }
-        return server.localPort
+        server.localPort
     }
 
     private fun teardown() {
@@ -867,25 +944,27 @@ class AirPlaySession(
         keepAliveSocket = null
         keepAliveThread?.interrupt()
         keepAliveThread = null
-        safeClose(eventServer)
-        eventServer = null
-        safeClose(eventSocket)
-        eventSocket = null
-        eventCipher = null
+        synchronized(eventLifecycleLock) {
+            safeClose(eventServer)
+            eventServer = null
+            safeClose(eventSocket)
+            eventSocket = null
+            eventCipher = null
+        }
         eventThreads.forEach { it.interrupt() }
         eventThreads.clear()
     }
 
     private fun acceptEvent(server: ServerSocket) {
+        var acceptedSocket: Socket? = null
         try {
-            val socket = server.accept()
+            val socket = server.accept().also { acceptedSocket = it }
             socket.setSoLinger(true, 0)
             // Avoid Nagle coalescing on this interactive event connection: small HID/event writes
             // need not wait for earlier unacknowledged data.
             socket.tcpNoDelay = true
             debugLog("airplay event connection accepted from ${socket.remoteSocketAddress} noDelay=${socket.tcpNoDelay}")
-            eventSocket = socket
-            val shared = pairVerify.shared
+            val shared = sharedSecret
             if (shared == null) {
                 Log.e(TAG, "airplay event rejected: pair-verify shared secret unavailable")
                 safeClose(socket)
@@ -904,8 +983,19 @@ class AirPlaySession(
                 "Events-Read-Encryption-Key".asciiBytes(),
                 32,
             )
-            eventCipher = ControlCipher(readKey, writeKey)
+            // Lock order: write -> lifecycle -> authentication. close releases authentication
+            // before teardown takes lifecycle, so it never creates a reverse nested order.
             synchronized(eventWriteLock) {
+                synchronized(eventLifecycleLock) {
+                    synchronized(authenticationLock) {
+                        if (!isAuthenticated || eventServer !== server || eventSocket != null) {
+                            safeClose(socket)
+                            return
+                        }
+                        eventSocket = socket
+                        eventCipher = ControlCipher(readKey, writeKey)
+                    }
+                }
                 sendPendingNightModeLocked()
             }
             val videoDelivery = videoPlaybackAvailability.setEventReady(true)
@@ -917,6 +1007,7 @@ class AirPlaySession(
                 Log.e(TAG, "airplay event accept failed", error)
                 close()
             }
+            safeClose(acceptedSocket)
         }
     }
 
@@ -931,7 +1022,7 @@ class AirPlaySession(
                 val count = input.read(buffer)
                 if (count < 0) break
                 val cipher = eventCipher ?: break
-                encrypted += buffer.copyOf(count)
+                encrypted = eventReceive.appendEncrypted(encrypted, buffer.copyOf(count))
                 val decrypted = try {
                     cipher.decrypt(encrypted)
                 } catch (error: Exception) {
@@ -939,10 +1030,14 @@ class AirPlaySession(
                     break
                 }
                 encrypted = decrypted.rest
-                plaintext += decrypted.data
-                val parsed = RtspMessage.parseMessages(plaintext)
-                plaintext = parsed.rest
-                for (message in parsed.messages) {
+                require(encrypted.size < 65_553) { "invalid encrypted remainder" }
+                plaintext = eventReceive.append(plaintext, decrypted.data)
+                var consumed = false
+                while (plaintext.isNotEmpty()) {
+                    val parsed = RtspMessage.parseMessages(plaintext, maxMessages = 1)
+                    plaintext = parsed.rest
+                    val message = parsed.messages.firstOrNull() ?: break
+                    consumed = true
                     if (message.method.startsWith("RTSP/") || message.method.startsWith("HTTP/")) continue
                     debugLog(
                         "airplay event rx ${message.method} ${message.path} cseq=${message.headers["cseq"] ?: "-"} body=${message.body.size}",
@@ -954,18 +1049,24 @@ class AirPlaySession(
                     )
                     trace("airplay event tx wireHex=${response.toHex()}")
                     synchronized(eventWriteLock) {
+                        if (!isAuthenticated) return
                         output.write(cipher.encrypt(response))
                         output.flush()
                     }
                 }
+                eventReceive.update(plaintext, encrypted.isNotEmpty(), newMessage = consumed)
             }
         } catch (error: Exception) {
             if (!closed.get()) Log.e(TAG, "airplay event read failed", error)
         } finally {
             debugLog("airplay event connection closed")
             videoPlaybackAvailability.setEventReady(false)
-            if (eventSocket === socket) eventSocket = null
-            eventCipher = null
+            synchronized(eventLifecycleLock) {
+                if (eventSocket === socket) {
+                    eventSocket = null
+                    eventCipher = null
+                }
+            }
             safeClose(socket)
             if (!closed.get()) close()
         }
@@ -991,6 +1092,8 @@ class AirPlaySession(
         const val STREAM_TYPE_DATA = 130
         const val STREAM_TYPE_MAIN_BUFFERED_AUDIO = 103
         private val BUFFERED_AUDIO_METHODS = setOf("SETRATE", "SETRATEANCHORTIME", "GETANCHOR", "FLUSHBUFFERED")
+        private val SENSITIVE_METHODS = BUFFERED_AUDIO_METHODS +
+            setOf("SETUP", "RECORD", "SET_PARAMETER", "TEARDOWN")
 
         const val READ_CHUNK_BYTES = 16 * 1024
         const val ZOOM_DIRECTION_IN = 0

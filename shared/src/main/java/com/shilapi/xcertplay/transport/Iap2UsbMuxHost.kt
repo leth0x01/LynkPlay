@@ -287,7 +287,10 @@ class Iap2UsbMuxHost private constructor(
         private const val WRITE_TIMEOUT_MILLIS = 2_000
         private const val CLOSE_JOIN_MARGIN_MILLIS = 100L
 
-        /** Performs the USBMUX v2 handshake and starts the framed reader. */
+        /**
+         * Validates arguments, then consumes [pipe]. Success transfers it to the returned host;
+         * handshake failure closes it here. The caller must not close it again after consumption.
+         */
         fun open(
             pipe: Iap2UsbSession,
             readTimeoutMillis: Long = 1_000,
@@ -298,7 +301,7 @@ class Iap2UsbMuxHost private constructor(
                 try {
                     it.begin()
                 } catch (error: Throwable) {
-                    it.close()
+                    try { it.close() } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
                     throw error
                 }
             }

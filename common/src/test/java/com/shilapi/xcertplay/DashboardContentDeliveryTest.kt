@@ -31,13 +31,11 @@ class DashboardContentDeliveryTest {
                 firmwareVersion = "1", hardwareVersion = "1", carPlayUsbInterfaceNumber = 3)),
             config, AirPlayIdentity(ByteArray(32), ByteArray(32), "test"), PairingStore(),
             object : AirPlaySessionListener {}, object : AirPlayMediaHandler {}, {})
-        private val phones = mutableListOf<AirPlaySession>()
-        fun phone(setup: Boolean = true): AirPlaySession = AirPlaySession(Socket(), config,
-            AirPlayIdentity(ByteArray(32), ByteArray(32), "test"), PairingStore(), null,
-            object : AirPlaySessionListener {}, object : AirPlayMediaHandler {
+        private val phones = mutableListOf<AuthenticatedAirPlayPhone>()
+        fun phone(setup: Boolean = true): AirPlaySession = AuthenticatedAirPlayPhone(config,
+            object : AirPlayMediaHandler {
                 override fun onScreen(session: AirPlaySession, type: Int, stream: Map<String, Any?>) = 1
-            }).also {
-                phones += it
+            }).also { phones += it }.session.also {
                 if (setup) setup(it)
             }
         fun activate(phone: AirPlaySession) = set(controller, "activeSession", phone)
@@ -57,9 +55,12 @@ class DashboardContentDeliveryTest {
             executor.submit {}.get(3, TimeUnit.SECONDS)
         }
         override fun close() {
-            controller.close()
-            controller.awaitClosed(2_000)
-            phones.forEach { it.close() }
+            try {
+                controller.close()
+                controller.awaitClosed(2_000)
+            } finally {
+                phones.forEach { it.close() }
+            }
         }
     }
 

@@ -48,6 +48,7 @@ internal class Lynk06ClusterLink(
     private val log: (String) -> Unit,
     private val abiSnapshot: () -> List<String> = Lynk06ClusterAbiProbe::snapshot,
     private val diagnostic: (String) -> Unit = log,
+    private val elapsedRealtime: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
     private val context = context.applicationContext
     private val thread = HandlerThread("lynk06-cluster-link").apply { start() }
@@ -91,6 +92,8 @@ internal class Lynk06ClusterLink(
     private var guidance: Lynk06NavigationInfo? = null
     private var lastGuidance: Lynk06NavigationInfo? = null
     private var lastGuidanceMillis = 0L
+    private var guidanceRecoveryPending = false
+    private var guidanceRecoveryAttempted = false
     @Volatile private var guidanceSentCount = 0
     @Volatile private var projectionGateReleased = false
     private val oemGuard = Lynk06OemNavigationGuard(this.context, ::logOnMain)
@@ -119,7 +122,21 @@ internal class Lynk06ClusterLink(
         worker.post { if (!stopped) { navigation = active; refresh() } }
     }
     fun setGuidance(next: com.shilapi.xcertplay.hud.ClusterTurnGuidance?) {
-        worker.post { if (!stopped) { guidance = Lynk06NavigationInfo.from(next); refresh() } }
+        worker.post {
+            if (!stopped) {
+                val info = Lynk06NavigationInfo.from(next)
+                if (guidance != null && info == null) {
+                    // Only invalidate local send baselines. No proven temporary OEM withdrawal contract.
+                    lastGuidance = null
+                    lastGuidanceMillis = 0L
+                    guidanceRecoveryPending = true
+                    guidanceRecoveryAttempted = false
+                    diagnosticLog("领克仪表：本地提示失效；未执行撤销；实际显示状态未验证")
+                }
+                guidance = info
+                refresh()
+            }
+        }
     }
 
     private fun initialize() {
@@ -242,6 +259,8 @@ internal class Lynk06ClusterLink(
                     lastGuidance = null
                     lastGuidanceMillis = 0L
                     guidance = null
+                    guidanceRecoveryPending = false
+                    guidanceRecoveryAttempted = false
                     projectionGateReleased = false
                 }
             }
@@ -292,13 +311,28 @@ internal class Lynk06ClusterLink(
     /** 只发送真实 iPhone 导航卡片；变化时限流，未变化时每 10 秒续发。 */
     private fun pushNavigationInfo() {
         val info = guidance ?: return
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = elapsedRealtime()
         if (lastGuidance != null && now - lastGuidanceMillis < 500L) return
         if (info == lastGuidance && now - lastGuidanceMillis < 10_000L) return
         // 完整导航卡片有独立状态；发送前记录退出时清空卡片的责任。
         navigationInfoCleanupPending = true
         saveCleanupState()
-        updateNavigationInfo(info)
+        val firstRecoveryAttempt = guidanceRecoveryPending && !guidanceRecoveryAttempted
+        if (firstRecoveryAttempt) {
+            guidanceRecoveryAttempted = true
+            diagnosticLog("领克仪表：本地提示恢复发送尝试；实际显示状态未验证")
+        }
+        try {
+            updateNavigationInfo(info)
+        } catch (error: Throwable) {
+            if (firstRecoveryAttempt) diagnosticLog("领克仪表：恢复接口调用失败，保留重试责任；实际显示状态未验证")
+            throw error
+        }
+        if (guidanceRecoveryPending) {
+            diagnosticLog("领克仪表：恢复接口调用成功；实际显示状态未验证")
+            guidanceRecoveryPending = false
+            guidanceRecoveryAttempted = false
+        }
         lastGuidance = info
         lastGuidanceMillis = now
         guidanceSentCount++

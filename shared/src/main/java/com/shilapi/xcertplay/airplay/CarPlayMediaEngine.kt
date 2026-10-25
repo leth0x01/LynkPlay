@@ -84,9 +84,44 @@ class CarPlayMediaEngine(
     )
 
     private val streams = ConcurrentHashMap<StreamKey, Closeable>()
+    private val screenOwnershipLock = Any()
+    private val screenCallbacksLock = Any()
+    private val pendingScreens = mutableMapOf<StreamKey, ScreenStream>()
+    private val retiringScreens = mutableMapOf<StreamKey, Int>()
+    internal var afterScreenPrepared: ((ScreenStream) -> Unit)? = null
+    internal var beforeScreenInstall: ((ScreenStream) -> Unit)? = null
+    internal var beforeScreenRegistration: ((ScreenStream) -> Unit)? = null
+    // Reserve session termination atomically with removing the current generation. A concurrent
+    // SETUP must not install a new screen between that removal and session.close().
+    private val endingScreenSessions = Collections.newSetFromMap(WeakHashMap<AirPlaySession, Boolean>())
     private val audioMeta = ConcurrentHashMap<StreamKey, AudioMeta>()
-    private val pendingMicrophone = ConcurrentHashMap<StreamKey, MicrophoneConfig>()
-    private val audioCaptures = ConcurrentHashMap<StreamKey, AudioPacketCapture>()
+    // Resource ownership is per session/key; sink ownership is per ID and owner identity (generation).
+    private class OrdinaryAudio(
+        val key: StreamKey,
+        val id: AudioStreamId,
+        val meta: AudioMeta,
+        val audio: AudioStream,
+        val capture: AudioPacketCapture?,
+    ) {
+        @Volatile var retired = false
+        var microphoneStart: MicrophoneStart? = null
+        var startingMicrophone = false // guarded by audioOutputLock
+        var stopAfterMicrophoneStart = false
+        lateinit var listener: AudioStream.Listener
+    }
+    private val ordinaryAudio = mutableMapOf<StreamKey, OrdinaryAudio>()
+    private val ordinaryOwners = mutableMapOf<AudioStreamId, OrdinaryAudio>()
+    private val ordinaryTransitions = mutableMapOf<AudioStreamId, OrdinaryAudio>()
+    private val ordinaryRetirements = mutableMapOf<AudioStreamId, OrdinaryAudio>()
+    private val retiredAudioSessions = Collections.newSetFromMap(WeakHashMap<AirPlaySession, Boolean>())
+    // Only short sink calls run here, never socket/file close or thread join. Reentrant SETUP is
+    // declined; reentrant retirement invalidates immediately and queues stop until delivery unwinds.
+    private val audioOutputLock = Any()
+    private var audioOutputDepth = 0
+    private val audioStops = java.util.ArrayDeque<OrdinaryAudio>()
+    private val audioMicrophoneStarts = mutableListOf<Pair<OrdinaryAudio, MicrophoneConfig>>()
+    private val audioCloses = mutableListOf<Closeable>()
+    private val failedAudioOutputs = mutableSetOf<AudioStreamId>()
     private val pendingIapTunnels = ConcurrentHashMap<AirPlaySession, PendingIapTunnel>()
     private val videoSettingsChannels = ConcurrentHashMap<AirPlaySession, VideoSettingsChannel>()
     private val bufferedStreams = ConcurrentHashMap<AirPlaySession, BufferedStream>()
@@ -126,57 +161,96 @@ class CarPlayMediaEngine(
     }
 
     override fun onScreen(session: AirPlaySession, type: Int, stream: Map<String, Any?>): Int? {
+        if (!session.isAuthenticated) return null
+        val local = session.localAddress?.takeUnless { it.isAnyLocalAddress } ?: return null
+        val peer = session.remoteAddress?.takeUnless { it.isAnyLocalAddress } ?: return null
+        if (session.isClosed) return null
         val key = outputKey(session, stream) ?: return null
         val streamKey = StreamKey(session, type)
         Log.i(TAG, "airplay screen key connectionID=${unsignedPlistDecimal(stream["streamConnectionID"])}")
-        val screen = ScreenStream(key, session::logDebug)
-        sink.setVideoDiagnosticHandler(type) {
-            if (it == "first frame rendered") session.videoFrameRendered()
-            session.logDebug("Video: $it")
+        val screen = ScreenStream(key, session::logDebug, bindAddress = local, expectedPeer = peer)
+        val prepared = synchronized(screenOwnershipLock) {
+            if (session.isClosed || session in endingScreenSessions || streamKey in retiringScreens || streamKey in pendingScreens) false
+            else { pendingScreens[streamKey] = screen; true }
         }
-        sink.setVideoRecoveryHandler(type) {
-            if (streams[streamKey] === screen) {
-                // The cluster asks for a keyframe of its own screen; the plain command is the main screen's.
-                val command = if (type == STREAM_TYPE_ALT_SCREEN) {
-                    mapOf("type" to "forceKeyFrame", "params" to mapOf("uuid" to AirPlayInfoPlist.ALT_UUID))
-                } else {
-                    mapOf("type" to "forceKeyFrame")
-                }
-                val sent = session.sendCommand(command)
-                session.logDebug("Video recovery: requested keyframe sent=$sent")
-            }
+        if (!prepared) { screen.close(); return null }
+        afterScreenPrepared?.invoke(screen)
+        fun isCurrentScreen(): Boolean = synchronized(screenOwnershipLock) {
+            streams[streamKey] === screen && !session.isClosed
         }
-        val port = screen.listen(
+        val port = try { screen.listen(
             object : ScreenStream.Listener by currentScreenListener(type, sink, isCurrent = { streams[streamKey] === screen }) {
                 override fun onClosed(cause: Throwable?) {
                     Log.w(
                         TAG,
                         "screen stream ended type=$type reason=${cause?.message ?: "peer EOF"}",
                     )
-                    if (streams.remove(streamKey, screen)) {
-                        sink.onScreenStreamActive(type, false)
+                    val endedCurrent = synchronized(screenOwnershipLock) {
+                        streams.remove(streamKey, screen).also { if (it) endingScreenSessions.add(session) }
                     }
-                    session.close()
+                    if (endedCurrent) {
+                        synchronized(screenCallbacksLock) { sink.onScreenStreamActive(type, false) }
+                        session.close()
+                    }
                 }
             },
-        )
-        streams.put(streamKey, screen)?.close()
-        sink.onScreenStreamActive(type, true)
-        return port
+        ) } catch (error: Exception) {
+            val cancelled = synchronized(screenOwnershipLock) { !pendingScreens.remove(streamKey, screen) }
+            screen.close()
+            if (cancelled || session.isClosed) return null
+            throw error
+        }
+        beforeScreenInstall?.invoke(screen)
+        var previous: Closeable? = null
+        val installed = synchronized(screenOwnershipLock) {
+            val pending = pendingScreens.remove(streamKey, screen)
+            if (!pending || session.isClosed || session in endingScreenSessions || streamKey in retiringScreens) false else {
+                beforeScreenRegistration?.invoke(screen)
+                previous = streams.put(streamKey, screen)
+                true
+            }
+        }
+        // Neither socket close nor sink callbacks run under the ownership lock.
+        previous?.close()
+        if (!installed) { screen.close(); return null }
+        synchronized(screenCallbacksLock) {
+            // Pending/cancelled readers never publish handlers. Publication and retirement share
+            // the callback serializer, but no sink call holds the ownership lock. Recheck between
+            // calls because a sink can synchronously reenter TEARDOWN or SETUP.
+            if (isCurrentScreen()) sink.setVideoDiagnosticHandler(type) {
+                if (isCurrentScreen()) {
+                    if (it == "first frame rendered") session.videoFrameRendered()
+                    session.logDebug("Video: $it")
+                }
+            }
+            if (isCurrentScreen()) sink.setVideoRecoveryHandler(type) {
+                if (isCurrentScreen()) {
+                    // The cluster requests its own screen's keyframe, not the main screen's.
+                    val command = if (type == STREAM_TYPE_ALT_SCREEN) {
+                        mapOf("type" to "forceKeyFrame", "params" to mapOf("uuid" to AirPlayInfoPlist.ALT_UUID))
+                    } else mapOf("type" to "forceKeyFrame")
+                    val sent = session.sendCommand(command)
+                    session.logDebug("Video recovery: requested keyframe sent=$sent")
+                }
+            }
+            if (isCurrentScreen()) sink.onScreenStreamActive(type, true)
+        }
+        return if (streams[streamKey] === screen && !session.isClosed) port else null
     }
 
     override fun onAudio(session: AirPlaySession, type: Int, stream: Map<String, Any?>): Map<String, Any?>? {
+        if (!session.isAuthenticated) return null
         val audioType = stream["audioType"]?.toString()?.lowercase() ?: "default"
         // Concurrent streams may share a type (e.g. music, guidance and Siri can all arrive as
         // type 100); only the same (type, audioType) pair replaces a previous stream.
         val streamKey = StreamKey(session, type, audioType)
         val streamId = AudioStreamId(type, audioType)
-        streams.remove(streamKey)?.close()
-        audioMeta.remove(streamKey)
-        audioCaptures.remove(streamKey)?.close()
-        if (pendingMicrophone.remove(streamKey) != null) sink.onMicrophoneStopped(streamId)
-        sink.onAudioStopped(streamId)
-
+        // Validate and prepare before touching the healthy owner. A sink callback cannot install a
+        // successor while its own delivery/stop is still on the stack.
+        if (synchronized(audioOutputLock) {
+                audioOutputDepth != 0 || session.isClosed || session in retiredAudioSessions ||
+                    streamId in ordinaryTransitions || streamId in ordinaryRetirements || streamId in failedAudioOutputs
+            }) return null
         val key = outputKey(session, stream) ?: return null
         val format = AudioStreamCodec.fromFormatBits(
             (stream["audioFormat"] as? Number)?.toLong() ?: 0L,
@@ -194,7 +268,6 @@ class CarPlayMediaEngine(
         val latencyMs = (stream["audioLatencyMs"] as? Number)?.toInt() ?: 0
         val meta = AudioMeta(type, format, connectionId, latencyMs)
         val microphone = microphoneConfig(session, type, stream, format)
-        if (microphone != null) pendingMicrophone[streamKey] = microphone
         if (type == STREAM_TYPE_MAIN_AUDIO && audioType != "media") {
             session.logDebug(
                 "Audio: setup type=$type audioType=$audioType input=${stream["input"] ?: "none"} " +
@@ -206,53 +279,79 @@ class CarPlayMediaEngine(
         }
 
         val capture = audioCaptureDirectory?.let { AudioPacketCapture(it, type) }
-        if (capture != null) audioCaptures[streamKey] = capture
         val clockProbe = RtpClockProbe()
-        val microphoneStart = microphone?.let { config -> MicrophoneStart { sink.onMicrophoneStarted(streamId, config) } }
         val audio = AudioStream(key, type, session::logDebug)
-        val (dataPort, controlPort) = audio.listen(
-            object : AudioStream.Listener {
-                override fun onStarted(firstSample: Int) {
-                    meta.firstSample = firstSample
-                    meta.originNs = System.nanoTime()
-                    sink.onAudioStarted(streamId, format, firstSample)
-                    microphoneStart?.onDownlink()
-                }
+        val owner = OrdinaryAudio(streamKey, streamId, meta, audio, capture)
+        val microphoneStart = microphone?.let { config ->
+            MicrophoneStart { deliverAudio(owner) { audioMicrophoneStarts.add(owner to config) } }
+        }
+        owner.microphoneStart = microphoneStart
+        owner.listener = object : AudioStream.Listener {
+            override fun onStarted(firstSample: Int) = deliverAudio(owner) {
+                meta.firstSample = firstSample
+                meta.originNs = System.nanoTime()
+                sink.onAudioStarted(streamId, format, firstSample)
+                // The sink may have reentered TEARDOWN. The start closure checks ownership again.
+                microphoneStart?.onDownlink()
+            }
 
-                override fun onRtp(rtp: ByteArray, sample: Int) {
-                    meta.position.observeRtp(sample)
-                    clockProbe.observe(sample, System.nanoTime())?.let { hz ->
-                        session.logDebug(
-                            "Audio: rtp clock type=$type audioType=$audioType " +
-                                "audioFormat=0x${java.lang.Long.toHexString((stream["audioFormat"] as? Number)?.toLong() ?: 0L)} " +
-                                "measuredHz=$hz microphoneClockHz=${microphone?.opusClockRate ?: "none"}",
-                        )
-                    }
-                    sink.onAudioRtp(streamId, format, rtp, sample)
+            override fun onRtp(rtp: ByteArray, sample: Int) = deliverAudio(owner) {
+                meta.position.observeRtp(sample)
+                clockProbe.observe(sample, System.nanoTime())?.let { hz ->
+                    session.logDebug(
+                        "Audio: rtp clock type=$type audioType=$audioType " +
+                            "audioFormat=0x${java.lang.Long.toHexString((stream["audioFormat"] as? Number)?.toLong() ?: 0L)} " +
+                            "measuredHz=$hz microphoneClockHz=${microphone?.opusClockRate ?: "none"}",
+                    )
                 }
+                sink.onAudioRtp(streamId, format, rtp, sample)
+            }
 
-                override fun onPacket(
-                    wire: ByteArray,
-                    rtp: ByteArray?,
-                    sample: Int?,
-                    error: Throwable?,
-                ) {
-                    capture?.record(wire, rtp, sample, error)
-                }
-            },
-        )
-        streams[streamKey] = audio
-        audioMeta[streamKey] = meta
+            override fun onPacket(wire: ByteArray, rtp: ByteArray?, sample: Int?, error: Throwable?) {
+                // File I/O has its own lock; it never holds the output lock or calls the sink.
+                capture?.let { synchronized(it) { if (!owner.retired) it.record(wire, rtp, sample, error) } }
+            }
+        }
+        val ports = try {
+            audio.listen(owner.listener)
+        } catch (error: Exception) {
+            audio.close()
+            capture?.close()
+            throw error
+        }
+        val (dataPort, controlPort) = ports
+        val accepted = audioTransaction {
+            if (session.isClosed || session in retiredAudioSessions || streamId in failedAudioOutputs ||
+                streamId in ordinaryTransitions || streamId in ordinaryRetirements) {
+                discardAudioLocked(owner)
+                false
+            } else {
+                ordinaryTransitions[streamId] = owner
+                ordinaryOwners[streamId]?.let(::retireAudioLocked)
+                true
+            }
+        }
+        // The transaction has now drained old sink cleanup OUTSIDE the output lock. The transition
+        // reserves this ID throughout stop/close, including reentrant and asynchronous SETUP calls.
+        val installed = accepted && audioTransaction {
+            ordinaryTransitions.remove(streamId, owner)
+            if (owner.retired || session.isClosed || session in retiredAudioSessions ||
+                streamId in failedAudioOutputs || streamId in ordinaryRetirements) {
+                discardAudioLocked(owner)
+                false
+            } else {
+                ordinaryAudio[streamKey] = owner
+                ordinaryOwners[streamId] = owner
+                streams[streamKey] = audio
+                audioMeta[streamKey] = meta
+                true
+            }
+        }
+        if (!installed) return null
         if (microphoneStart != null && MicrophoneStart.startsWithoutDownlink(audioType)) {
             microphoneStart.scheduleSilentStart(microphoneScheduler, MicrophoneStart.SILENT_START_MILLIS) { startNow ->
-                // Atomic with TEARDOWN, which removes the pending entry before it stops the microphone.
-                var started = false
-                pendingMicrophone.computeIfPresent(streamKey) { _, pending ->
-                    if (pending === microphone) started = startNow()
-                    pending
-                }
-                if (started) {
-                    session.logDebug(
+                deliverAudio(owner) {
+                    if (startNow()) session.logDebug(
                         "Audio: microphone started without downlink audio type=$type audioType=$audioType " +
                             "afterMs=${MicrophoneStart.SILENT_START_MILLIS}",
                     )
@@ -268,6 +367,10 @@ class CarPlayMediaEngine(
     }
 
     override fun onBufferedAudio(session: AirPlaySession, stream: Map<String, Any?>): Map<String, Any?>? {
+        if (!session.isAuthenticated) return null
+        // A buffered close can wait for a sink callback reentering ordinary teardown. Never
+        // create/replace it from a callback that already holds the ordinary output monitor.
+        if (synchronized(audioOutputLock) { audioOutputDepth != 0 }) return null
         if (!synchronized(bufferedOwnershipLock) { mayInstallBufferedLocked(session) }) return null
         val type = BufferedAudioStream.STREAM_TYPE
         val streamKey = StreamKey(session, type, "media")
@@ -347,6 +450,7 @@ class CarPlayMediaEngine(
         method: String,
         body: Map<String, Any?>,
     ): Map<String, Any?>? {
+        if (!session.isAuthenticated) return null
         val buffered = synchronized(bufferedOwnershipLock) { bufferedStreams[session]?.stream } ?: return null
         val rtpTime = (body["rtpTime"] as? Number)?.toLong()
         val rate = when ((body["rate"] as? Number)?.toDouble()) {
@@ -368,6 +472,7 @@ class CarPlayMediaEngine(
     }
 
     override fun onDataStream(session: AirPlaySession, stream: Map<String, Any?>): Map<String, Any?>? {
+        if (!session.isAuthenticated) return null
         val uuid = (stream["clientTypeUUID"] as? String)?.uppercase() ?: return null
         if (session.videoInCar) videoDataStream(session, uuid, stream)?.let { return it }
         if (uuid != IAP_DATASTREAM_UUID) return null
@@ -460,6 +565,7 @@ class CarPlayMediaEngine(
     }
 
     override fun onSetupResponseSent(session: AirPlaySession) {
+        if (!session.isAuthenticated) return
         val pending = pendingIapTunnels.remove(session) ?: return
         val attached = try {
             pending.handler(pending.bridge)
@@ -475,7 +581,8 @@ class CarPlayMediaEngine(
     }
 
     override fun onFeedback(session: AirPlaySession): Map<String, Any?>? {
-        val active = audioMeta.values.toList()
+        if (!session.isAuthenticated) return null
+        val active = audioMeta.entries.filter { it.key.session === session }.map { it.value }
         val buffered = bufferedStreams[session]
         if (active.isEmpty() && buffered == null) return null
         val streams = active.map { meta ->
@@ -511,41 +618,200 @@ class CarPlayMediaEngine(
     }
 
     override fun onTeardown(session: AirPlaySession, type: Int) {
-        if (type == STREAM_TYPE_DATA) clearPendingIapTunnel(session)
+        if (isScreenStreamType(type)) {
+            val detached = detachScreens(session, type)
+            val cleanup = { finishScreens(session, type, detached) }
+            if (!deferAudioLifecycle(cleanup)) cleanup()
+            return
+        }
         if (type == BufferedAudioStream.STREAM_TYPE) {
             retireBuffered(session)
             return
         }
+        retireOrdinaryAudio(session, type)
+        if (!deferAudioLifecycle { finishTeardown(session, type) }) finishTeardown(session, type)
+    }
+
+    private fun finishTeardown(session: AirPlaySession, type: Int) {
+        if (type == STREAM_TYPE_DATA) clearPendingIapTunnel(session)
         // TEARDOWN carries only the stream type; release every audioType variant of it.
-        val tornDown = streams.keys.filter { it.session === session && it.type == type }
-        tornDown.forEach { key ->
-            val streamId = AudioStreamId(key.type, key.audioType)
-            if (pendingMicrophone.remove(key) != null) sink.onMicrophoneStopped(streamId)
-            audioMeta.remove(key)
-            audioCaptures.remove(key)?.close()
-            // BufferedAudioStream owns serialized sink cleanup; stopping it first from here
-            // could interleave with its in-flight delivery and recreate a stale renderer.
-            if (key.type != BufferedAudioStream.STREAM_TYPE) sink.onAudioStopped(streamId)
-            streams.remove(key)?.close()
-        }
+        val tornDown = streams.keys.filter { it.session === session && it.type == type && it.audioType.isEmpty() }
+        tornDown.forEach { key -> streams.remove(key)?.close() }
         if (isScreenStreamType(type)) sink.onScreenStreamActive(type, false)
     }
 
     override fun onSessionClosed(session: AirPlaySession) {
+        val detached = detachScreens(session, null)
+        retireOrdinaryAudio(session)
+        val cleanup = { finishScreens(session, null, detached); finishSessionClosed(session) }
+        if (!deferAudioLifecycle(cleanup)) cleanup()
+    }
+
+    private fun detachScreens(session: AirPlaySession, type: Int?): List<Pair<StreamKey, Closeable>> =
+        synchronized(screenOwnershipLock) {
+            if (type == null) endingScreenSessions.add(session)
+            else {
+                val key = StreamKey(session, type)
+                retiringScreens[key] = (retiringScreens[key] ?: 0) + 1
+            }
+            val keys = (streams.keys + pendingScreens.keys).filter {
+                it.session === session && isScreenStreamType(it.type) && (type == null || it.type == type)
+            }.toSet()
+            keys.flatMap { key ->
+                listOfNotNull(streams.remove(key), pendingScreens.remove(key)).map { key to it }
+            }
+        }
+
+    private fun finishScreens(session: AirPlaySession, type: Int?, detached: List<Pair<StreamKey, Closeable>>) {
+        try {
+            detached.forEach { it.second.close() }
+            synchronized(screenCallbacksLock) {
+                (if (type != null) listOf(type) else detached.map { it.first.type }.distinct())
+                    .forEach { sink.onScreenStreamActive(it, false) }
+            }
+        } finally {
+            if (type != null) synchronized(screenOwnershipLock) {
+                val key = StreamKey(session, type)
+                val remaining = (retiringScreens[key] ?: 1) - 1
+                if (remaining == 0) retiringScreens.remove(key) else retiringScreens[key] = remaining
+            }
+        }
+    }
+
+    private fun finishSessionClosed(session: AirPlaySession) {
         clearPendingIapTunnel(session)
         retireBuffered(session)
         videoSettingsChannels.remove(session)?.close()
         val sessionStreams = streams.keys.filter {
-            it.session === session && it.type != BufferedAudioStream.STREAM_TYPE
+            it.session === session && it.type != BufferedAudioStream.STREAM_TYPE && !isScreenStreamType(it.type)
         }
-        sessionStreams
-            .filter { isScreenStreamType(it.type) }
-            .forEach { sink.onScreenStreamActive(it.type, false) }
         sessionStreams.forEach { streams.remove(it)?.close() }
-        audioMeta.clear()
-        pendingMicrophone.clear()
-        audioCaptures.values.forEach(AudioPacketCapture::close)
-        audioCaptures.clear()
+    }
+
+    // A reentrant sink can close a whole session containing other media. Defer that work too:
+    // even a buffered-stream close must not join a thread while the ordinary output lock is held.
+    private fun deferAudioLifecycle(action: () -> Unit): Boolean = synchronized(audioOutputLock) {
+        if (audioOutputDepth == 0) false else {
+            audioCloses.add(Closeable { action() })
+            true
+        }
+    }
+
+    /** Serialize delivery and ownership; retirement barriers keep slow sink stop/close lock-free. */
+    private fun <T> audioTransaction(action: () -> T): T {
+        var stops = emptyList<OrdinaryAudio>()
+        var microphoneStarts = emptyList<Pair<OrdinaryAudio, MicrophoneConfig>>()
+        var closes = emptyList<Closeable>()
+        try {
+            return synchronized(audioOutputLock) {
+                audioOutputDepth++
+                try {
+                    action()
+                } finally {
+                    try {
+                        if (audioOutputDepth == 1) {
+                            stops = audioStops.toList()
+                            audioStops.clear()
+                            microphoneStarts = audioMicrophoneStarts.toList()
+                            audioMicrophoneStarts.clear()
+                            closes = audioCloses.toList()
+                            audioCloses.clear()
+                        }
+                    } finally {
+                        audioOutputDepth--
+                    }
+                }
+            }
+        } finally {
+            try {
+                stops.forEach(::stopAudio)
+                microphoneStarts.forEach { (owner, config) -> startMicrophone(owner, config) }
+            } finally {
+                closes.forEach { resource ->
+                    try { resource.close() } catch (error: Exception) { Log.w(TAG, "audio resource close failed", error) }
+                }
+            }
+        }
+    }
+
+    private fun deliverAudio(owner: OrdinaryAudio, delivery: () -> Unit) {
+        audioTransaction {
+            if (!owner.retired && ordinaryOwners[owner.id] === owner && !owner.key.session.isClosed) delivery()
+        }
+    }
+
+    private fun discardAudioLocked(owner: OrdinaryAudio) {
+        if (owner.retired) return
+        owner.retired = true
+        owner.microphoneStart?.cancel()
+        audioCloses.add(owner.audio)
+        owner.capture?.let { capture -> audioCloses.add(Closeable { synchronized(capture) { capture.close() } }) }
+    }
+
+    private fun retireAudioLocked(owner: OrdinaryAudio) {
+        if (owner.retired) return
+        ordinaryAudio.remove(owner.key, owner)
+        streams.remove(owner.key, owner.audio)
+        audioMeta.remove(owner.key, owner.meta)
+        if (ordinaryOwners.remove(owner.id, owner)) {
+            ordinaryRetirements[owner.id] = owner
+            audioStops.add(owner)
+        }
+        discardAudioLocked(owner)
+    }
+
+    private fun startMicrophone(owner: OrdinaryAudio, config: MicrophoneConfig) {
+        val current = synchronized(audioOutputLock) {
+            if (owner.retired || ordinaryOwners[owner.id] !== owner || owner.key.session.isClosed) false else {
+                owner.startingMicrophone = true
+                true
+            }
+        }
+        if (!current) return
+        try {
+            sink.onMicrophoneStarted(owner.id, config)
+        } finally {
+            val stop = synchronized(audioOutputLock) {
+                owner.startingMicrophone = false
+                owner.stopAfterMicrophoneStart.also { owner.stopAfterMicrophoneStart = false }
+            }
+            if (stop) stopAudio(owner)
+        }
+    }
+
+    private fun stopAudio(old: OrdinaryAudio) {
+        // Starting a microphone can itself block/reenter. Retirement stays reserved until that
+        // call returns, so an asynchronous/reentrant teardown cannot stop-then-resurrect the uplink.
+        if (synchronized(audioOutputLock) {
+                if (old.startingMicrophone) {
+                    old.stopAfterMicrophoneStart = true
+                    true
+                } else false
+            }) return
+        // Android microphone stop closes UDP and joins its worker. Keep the retirement reservation,
+        // not a monitor, across these calls; no generation can publish/deliver this ID until done.
+        try {
+            try {
+                if (old.microphoneStart != null) sink.onMicrophoneStopped(old.id)
+            } finally {
+                sink.onAudioStopped(old.id)
+            }
+        } catch (error: Exception) {
+            synchronized(audioOutputLock) { failedAudioOutputs.add(old.id) }
+            Log.w(TAG, "audio output cleanup failed id=${old.id}", error)
+        } finally {
+            synchronized(audioOutputLock) { ordinaryRetirements.remove(old.id, old) }
+        }
+    }
+
+    private fun retireOrdinaryAudio(session: AirPlaySession, type: Int? = null) {
+        audioTransaction {
+            if (type == null) retiredAudioSessions.add(session)
+            ordinaryTransitions.values.filter { it.key.session === session && (type == null || it.key.type == type) }
+                .toList().forEach(::discardAudioLocked)
+            ordinaryAudio.values.filter { it.key.session === session && (type == null || it.key.type == type) }
+                .toList().forEach(::retireAudioLocked)
+        }
     }
 
     /** Removes ownership before a close that may block on delivery or invoke the sink. */
@@ -572,15 +838,20 @@ class CarPlayMediaEngine(
                 }
             }
         }
-        try {
-            pending?.stream?.close()
-            previous?.stream?.close()
-        } finally {
-            synchronized(bufferedOwnershipLock) {
-                if (retirement != null && bufferedTransition === retirement &&
-                    previous?.stream?.outputCleanupComplete == true) bufferedTransition = null
+        // Bind/detach now, not when a deferred task finally runs. The captured barrier prevents
+        // a later SETUP from publishing until these exact resources have completed output cleanup.
+        val cleanup: () -> Unit = {
+            try {
+                pending?.stream?.close()
+                previous?.stream?.close()
+            } finally {
+                synchronized(bufferedOwnershipLock) {
+                    if (retirement != null && bufferedTransition === retirement &&
+                        previous?.stream?.outputCleanupComplete == true) bufferedTransition = null
+                }
             }
         }
+        if (!deferAudioLifecycle(cleanup)) cleanup()
     }
 
     private fun replacePendingIapTunnel(session: AirPlaySession, next: PendingIapTunnel) {

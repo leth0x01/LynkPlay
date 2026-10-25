@@ -10,22 +10,51 @@ package com.shilapi.xcertplay.airplay
 object BplistCodec {
     private val magic = "bplist00".toByteArray(Charsets.US_ASCII)
 
-    fun decode(bytes: ByteArray): Any? {
-        require(bytes.size >= 40) { "bplist: too short" }
-        require(bytes.copyOfRange(0, magic.size).contentEquals(magic)) { "bplist: bad magic" }
+    /** Local to a request; outer command and its one embedded plist share this budget. */
+    class DecodeBudget {
+        internal var nodes = 16_384
+        private var copied = 4 * 1024 * 1024
+        internal fun copyBytes(count: Long) {
+            require(count >= 0 && count <= copied) { "bplist: copy budget exceeded" }
+            copied -= count.toInt()
+        }
+        internal fun enter(depth: Int) {
+            require(depth <= 64 && nodes > 0) { "bplist: expansion budget exceeded" }
+            nodes--
+        }
+    }
 
+    fun decode(bytes: ByteArray, budget: DecodeBudget = DecodeBudget()): Any? {
+        require(bytes.size >= 40) { "bplist: too short" }
+        require(magic.indices.all { bytes[it] == magic[it] }) { "bplist: bad magic" }
         val trailer = bytes.size - 32
         val offsetSize = bytes[trailer + 6].toInt() and 0xff
         val refSize = bytes[trailer + 7].toInt() and 0xff
-        val numObjects = readBigEndianLong(bytes, (trailer + 8).toLong(), 8).toInt()
-        val topObject = readBigEndianLong(bytes, (trailer + 16).toLong(), 8).toInt()
-        val offsetTable = readBigEndianLong(bytes, (trailer + 24).toLong(), 8)
-
-        val offsets = LongArray(numObjects)
-        for (index in offsets.indices) {
-            offsets[index] = readBigEndianLong(bytes, offsetTable + index.toLong() * offsetSize, offsetSize)
+        require(offsetSize in 1..8 && refSize in 1..8) { "bplist: bad widths" }
+        val numObjects = boundedUnsigned(bytes, trailer + 8, 8, 16_384)
+        require(numObjects > 0) { "bplist: empty table" }
+        val topObject = boundedUnsigned(bytes, trailer + 16, 8, numObjects - 1)
+        val offsetTable = boundedUnsigned(bytes, trailer + 24, 8, trailer)
+        require(offsetTable >= 8 && numObjects <= (trailer - offsetTable) / offsetSize) { "bplist: bad offset table" }
+        val offsets = IntArray(numObjects) { index ->
+            boundedUnsigned(bytes, offsetTable + index * offsetSize, offsetSize, offsetTable - 1).also {
+                require(it >= 8) { "bplist: bad object offset" }
+            }
         }
-        return readObject(bytes, offsets, refSize, topObject)
+        return Decoder(bytes, offsets, refSize, offsetTable, budget).read(topObject, 1)
+    }
+
+    /** For structural quantities, never truncate the high bits or accept negative values. */
+    private fun boundedUnsigned(bytes: ByteArray, offset: Int, size: Int, maximum: Int): Int {
+        require(offset >= 0 && size in 1..8 && size <= bytes.size - offset && maximum >= 0) { "bplist: truncated integer" }
+        var value = 0L
+        for (i in 0 until size) {
+            val next = bytes[offset + i].toInt() and 255
+            val candidate = value * 256 + next // value is bounded to Int before every iteration.
+            require(candidate <= maximum) { "bplist: quantity out of range" }
+            value = candidate
+        }
+        return value.toInt()
     }
 
     fun encode(root: Any?): ByteArray {
@@ -109,82 +138,97 @@ object BplistCodec {
         return concatBytes(*parts.toTypedArray())
     }
 
-    private fun readObject(bytes: ByteArray, offsets: LongArray, refSize: Int, index: Int): Any? {
-        var position = offsets[index].toInt()
-        val markerByte = bytes[position].toInt() and 0xff
-        val type = markerByte ushr 4
-        val nibble = markerByte and 0x0f
-        position++
-
-        fun readCount(): Int {
-            if (nibble != 0x0f) return nibble
-            val sizeMarker = bytes[position].toInt() and 0xff
-            position++
-            val intBytes = 1 shl (sizeMarker and 0x0f)
-            val count = readBigEndianLong(bytes, position.toLong(), intBytes).toInt()
-            position += intBytes
-            return count
+    private class Decoder(
+        val bytes: ByteArray, val offsets: IntArray, val refSize: Int,
+        val end: Int, val budget: DecodeBudget,
+    ) {
+        private val active = BooleanArray(offsets.size)
+        private fun span(position: Int, size: Long) {
+            require(position in 8..end && size >= 0 && size <= end - position) { "bplist: object outside object region" }
         }
-
-        return when (type) {
-            0x0 -> when (nibble) {
-                0x00 -> null
-                0x08 -> false
-                0x09 -> true
-                else -> throw IllegalArgumentException("bplist: unsupported primitive 0x0$nibble")
-            }
-            0x1 -> {
-                val size = 1 shl nibble
-                readBigEndianLong(bytes, position.toLong(), size)
-            }
-            0x2 -> {
-                val size = 1 shl nibble
-                when (size) {
-                    4 -> Float.fromBits(readBigEndianLong(bytes, position.toLong(), size).toInt())
-                    8 -> Double.fromBits(readBigEndianLong(bytes, position.toLong(), size))
-                    else -> throw IllegalArgumentException("bplist: unsupported real size $size")
+        fun read(index: Int, depth: Int): Any? {
+            budget.enter(depth)
+            require(!active[index]) { "bplist: cycle" }
+            active[index] = true
+            try {
+                var position = offsets[index]
+                span(position, 1)
+                val marker = bytes[position++].toInt() and 255
+                val type = marker ushr 4
+                val nibble = marker and 15
+                fun count(): Int {
+                    if (nibble != 15) return nibble
+                    span(position, 1)
+                    val lengthMarker = bytes[position++].toInt() and 255
+                    require(lengthMarker ushr 4 == 1 && (lengthMarker and 15) <= 3) { "bplist: invalid length marker" }
+                    val width = 1 shl (lengthMarker and 15)
+                    span(position, width.toLong())
+                    return boundedUnsigned(bytes, position, width, end).also { position += width }
                 }
-            }
-            // Date: 8-byte real, seconds since 2001-01-01 UTC.
-            0x3 -> java.util.Date(
-                Math.round((Double.fromBits(readBigEndianLong(bytes, position.toLong(), 8)) + APPLE_EPOCH_SECONDS) * 1000),
-            )
-            0x4 -> {
-                val count = readCount()
-                bytes.copyOfRange(position, position + count)
-            }
-            // UID (keyed archives): its integer value.
-            0x8 -> readBigEndianLong(bytes, position.toLong(), nibble + 1)
-            0x5 -> {
-                val count = readCount()
-                String(bytes, position, count, Charsets.US_ASCII)
-            }
-            0x6 -> {
-                val count = readCount()
-                String(bytes, position, count * 2, Charsets.UTF_16BE)
-            }
-            0xa, 0xc -> {
-                val count = readCount()
-                val array = ArrayList<Any?>(count)
-                for (i in 0 until count) {
-                    val reference = readBigEndianLong(bytes, position + i.toLong() * refSize, refSize).toInt()
-                    array.add(readObject(bytes, offsets, refSize, reference))
+                fun integer(width: Int): Long {
+                    span(position, width.toLong())
+                    return readBigEndianLong(bytes, position.toLong(), width)
                 }
-                array
-            }
-            0xd -> {
-                val count = readCount()
-                val dict = LinkedHashMap<String, Any?>(count)
-                for (i in 0 until count) {
-                    val keyReference = readBigEndianLong(bytes, position + i.toLong() * refSize, refSize).toInt()
-                    val valueReference =
-                        readBigEndianLong(bytes, position + (count + i).toLong() * refSize, refSize).toInt()
-                    dict[readObject(bytes, offsets, refSize, keyReference).toString()] =
-                        readObject(bytes, offsets, refSize, valueReference)
+                fun ref(at: Int) = boundedUnsigned(bytes, at, refSize, offsets.size - 1)
+                return when (type) {
+                    0 -> when (nibble) {
+                        0 -> null
+                        8 -> false
+                        9 -> true
+                        else -> throw IllegalArgumentException("bplist: unsupported primitive")
+                    }
+                    1 -> {
+                        require(nibble <= 4) { "bplist: invalid integer width" }
+                        integer(1 shl nibble) // Preserve low 64 bits of legal 16-byte integers.
+                    }
+                    2 -> when (nibble) {
+                        2 -> Float.fromBits(integer(4).toInt())
+                        3 -> Double.fromBits(integer(8))
+                        else -> throw IllegalArgumentException("bplist: invalid real")
+                    }
+                    3 -> {
+                        require(nibble == 3) { "bplist: invalid date" }
+                        java.util.Date(Math.round((Double.fromBits(integer(8)) + APPLE_EPOCH_SECONDS) * 1000))
+                    }
+                    8 -> integer(nibble + 1)
+                    4, 5, 6 -> {
+                        val count = count()
+                        val length = count.toLong() * if (type == 6) 2 else 1
+                        span(position, length)
+                        // String storage plus conservative temporary charset copy, before allocation.
+                        budget.copyBytes(if (type == 4) length else length * 4)
+                        when (type) {
+                            4 -> bytes.copyOfRange(position, position + length.toInt())
+                            5 -> String(bytes, position, length.toInt(), Charsets.US_ASCII)
+                            else -> String(bytes, position, length.toInt(), Charsets.UTF_16BE)
+                        }
+                    }
+                    10, 12, 13 -> {
+                        val count = count()
+                        val refs = count.toLong() * if (type == 13) 2 else 1
+                        require(refs <= budget.nodes) { "bplist: container exceeds remaining nodes" }
+                        span(position, refs * refSize)
+                        if (type == 13) {
+                            val result = LinkedHashMap<String, Any?>(count)
+                            repeat(count) { i ->
+                                val keyIndex = ref(position + i * refSize)
+                                val keyType = (bytes[offsets[keyIndex]].toInt() and 255) ushr 4
+                                require(keyType == 5 || keyType == 6) { "bplist: dictionary key is not a string" }
+                                val key = read(keyIndex, depth + 1) as String
+                                result[key] = read(ref(position + (count + i) * refSize), depth + 1)
+                            }
+                            result
+                        } else {
+                            val result = ArrayList<Any?>(count)
+                            repeat(count) { result.add(read(ref(position + it * refSize), depth + 1)) }
+                            result
+                        }
+                    }
+                    else -> throw IllegalArgumentException("bplist: unsupported object type")
                 }
-                dict
+            } finally {
+                active[index] = false
             }
-            else -> throw IllegalArgumentException("bplist: unsupported object type 0x${type.toString(16)}")
         }
     }
 
@@ -227,7 +271,12 @@ object BplistCodec {
             else -> 0
         }
         val raw = number.toByteArray()
-        return byteArrayOf((0x10 or log).toByte()) + raw.copyOfRange(raw.size - size, raw.size)
+        val payload = ByteArray(size)
+        val skip = if (raw.size > 1 && raw[0] == 0.toByte()) 1 else 0
+        val count = raw.size - skip
+        require(count <= size) { "bplist: integer exceeds width" }
+        raw.copyInto(payload, size - count, skip, raw.size)
+        return byteArrayOf((0x10 or log).toByte()) + payload
     }
 
     private fun marker(type: Int, count: Int): ByteArray {

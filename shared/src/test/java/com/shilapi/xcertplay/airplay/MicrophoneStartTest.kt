@@ -46,6 +46,25 @@ class MicrophoneStartTest {
         assertEquals(0, starts.get())
     }
 
+    @Test fun cancellationBlocksBothLateDownlinkAndAlreadyDispatchedTimer() {
+        var dispatched: (() -> Boolean)? = null
+        gate.scheduleSilentStart(scheduler, 0) { dispatched = it }
+        drain()
+        gate.cancel()
+        gate.cancel()
+        assertFalse(dispatched!!())
+        gate.onDownlink()
+        assertEquals(0, starts.get())
+    }
+
+    @Test fun cancelledGateCannotScheduleAnotherStart() {
+        gate.cancel()
+        gate.scheduleSilentStart(scheduler, 0) { it() }
+        gate.onDownlink()
+        drain()
+        assertEquals(0, starts.get())
+    }
+
     @Test fun callsWaitForTheirDownlinkAndOtherInputStreamsDoNot() {
         assertFalse(MicrophoneStart.startsWithoutDownlink("telephony"))
         assertTrue(MicrophoneStart.startsWithoutDownlink("speechrecognition"))

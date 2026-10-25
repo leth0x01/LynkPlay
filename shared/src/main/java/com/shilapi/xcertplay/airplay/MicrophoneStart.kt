@@ -16,6 +16,12 @@ internal class MicrophoneStart(private val start: () -> Unit) {
     private val claimed = AtomicBoolean()
     @Volatile private var silentStart: Future<*>? = null
 
+    /** Retire this gate; an already executing start must also be guarded by its output owner. */
+    fun cancel() {
+        claimed.set(true)
+        silentStart?.cancel(false)
+    }
+
     /** The first downlink packet arrived. */
     fun onDownlink() {
         silentStart?.cancel(false)
@@ -42,6 +48,8 @@ internal class MicrophoneStart(private val start: () -> Unit) {
                 }
             }
         }, delayMillis, TimeUnit.MILLISECONDS)
+        // Retirement/downlink can win while schedule() is publishing the future.
+        if (claimed.get()) silentStart?.cancel(false)
     }
 
     companion object {
