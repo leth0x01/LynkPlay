@@ -1325,6 +1325,7 @@ class CarPlayHostActivity : ComponentActivity() {
             }
         }, ::appendLog, diagnostic = { message -> AsyncDiagnosticLog.append(displayDiagnosticLog, message) })
         lynk06ClusterLink = link
+        link.setClusterOutputReady(clusterSurface?.isValid == true && SCREEN_TYPE_ALT in activeScreenStreamTypes)
         link.start()
         com.shilapi.xcertplay.hud.CarPlayNavigationStatus.setListener(lynk06NavigationListener)
         com.shilapi.xcertplay.hud.BydNavigationOutputs.setNavigationGuidanceListener(lynk06GuidanceListener)
@@ -1495,6 +1496,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun dismissClusterPresentation() {
         com.shilapi.xcertplay.hud.CarPlayNavigationStatus.clearListener(lynk06NavigationListener)
         com.shilapi.xcertplay.hud.BydNavigationOutputs.clearNavigationGuidanceListener(lynk06GuidanceListener)
+        lynk06ClusterLink?.setClusterOutputReady(false)
         lynk06ClusterLink?.close()
         lynk06ClusterLink = null
         lynk06ClusterState = Lynk06ClusterState()
@@ -1510,6 +1512,7 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun onClusterSurface(surface: Surface?) {
+        lynk06ClusterLink?.setClusterOutputReady(surface?.isValid == true && SCREEN_TYPE_ALT in activeScreenStreamTypes)
         if (clusterSurface === surface) return
         // A direct handoff lets MediaCodec.setOutputSurface preserve its reference frames.
         // Clearing first would destroy the decoder and can leave stream 111 waiting for an IDR.
@@ -6730,7 +6733,9 @@ class CarPlayHostActivity : ComponentActivity() {
                         appendLog("Cluster map: CarPlay map is back; taking the cluster again")
                         ensureClusterPresentation()
                     }
+                    lynk06ClusterLink?.setClusterOutputReady(clusterSurface?.isValid == true)
                 } else {
+                    lynk06ClusterLink?.setClusterOutputReady(false)
                     mainHandler.postDelayed(hideIdleCenterMap, CENTER_MAP_IDLE_MILLIS)
                     // A reconnect is quicker. When the iPhone has gone, the car may stop DiPlay soon after,
                     // and a cluster still held then stayed in BYD's simple mode until a restart (#883, #803).

@@ -20,16 +20,74 @@ class Lynk06ClusterLinkTest {
     private lateinit var vendor: DimInteraction
     private lateinit var link: Lynk06ClusterLink
     private val states = CopyOnWriteArrayList<Lynk06ClusterState>()
+    private val logs = CopyOnWriteArrayList<String>()
 
     @Before fun setUp() {
+        Lynk06MapDiagnostics.resetForTest()
         vendor = DimInteraction()
         DimInteraction.instance = vendor
-        link = Lynk06ClusterLink(RuntimeEnvironment.getApplication(), { states.add(it) }, {})
+        link = Lynk06ClusterLink(RuntimeEnvironment.getApplication(), { states.add(it) }, { logs.add(it) })
         link.start()
         await { states.lastOrNull()?.available == true }
     }
 
-    @After fun tearDown() { link.close(); await { vendor.disconnected && vendor.watcher == null } }
+    @After fun tearDown() {
+        link.close(); await { vendor.disconnected && vendor.watcher == null }
+        Lynk06MapDiagnostics.resetForTest()
+    }
+
+    private fun history() = Lynk06MapDiagnostics.report().lineSequence().filter { it.startsWith("seq=") }.toList()
+
+    @Test fun `critical history records returned projection and raw mode boolean then survives close cleanup`() {
+        link.setNavigation(true)
+        await { states.lastOrNull()?.showMap == true }
+        assertTrue(history().any { it.contains("kind=projection-on-returned") })
+        assertTrue(history().any { it.contains("kind=navi-mode-returned n=1 mode=3 return=true") })
+        link.close()
+        await { vendor.disconnected && vendor.watcher == null }
+        val entries = history()
+        assertTrue(entries.first().contains("kind=link-start"))
+        val close = entries.indexOfFirst { it.contains("kind=link-close") }
+        val off = entries.indexOfFirst { it.contains("kind=projection-off-returned") }
+        assertTrue(close >= 0 && off > close)
+        assertEquals(false, Lynk06MapDiagnostics.snapshot().navigationRequested)
+        assertEquals(false, Lynk06MapDiagnostics.snapshot().adapterAvailable)
+    }
+
+    @Test fun `critical history records projection failures without copying vendor exception messages`() {
+        vendor.failPresentationSwitch = true
+        link.setNavigation(true)
+        await { states.lastOrNull()?.showMap == true }
+        assertTrue(history().any { it.contains("kind=projection-on-failed") })
+        link.close()
+        await { vendor.disconnected && vendor.watcher == null }
+        assertTrue(history().any { it.contains("kind=projection-off-failed") })
+        assertFalse(history().any { it.contains("模拟投影声明失败") || it.contains("Throwable") || it.contains("Exception") })
+    }
+
+    @Test fun `critical history does not interpret false mode return as a failed call`() {
+        vendor.switchAccepted = false
+        link.setNavigation(true)
+        await { states.lastOrNull()?.showMap == true }
+        assertTrue(history().any { it.contains("kind=navi-mode-returned n=1 mode=3 return=false") })
+        assertFalse(history().any { it.contains("kind=navi-mode-failed") })
+    }
+
+    @Test fun `critical history records thrown mode call without retaining raw exception or URI`() {
+        val type = com.ecarx.xui.adaptapi.diminteraction.IDimMenuInteraction::class.java
+        val throwingMenu = java.lang.reflect.Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, args ->
+            if (method.name == "switchNaviMode") error("token=synthetic-secret road=private-road https://example.invalid/cover")
+            method.invoke(vendor, *(args ?: emptyArray()))
+        }
+        Lynk06ClusterLink::class.java.getDeclaredField("menu").apply { isAccessible = true }.set(link, throwingMenu)
+        link.setNavigation(true)
+        await { states.lastOrNull()?.showMap == true }
+        val entries = history()
+        assertTrue(entries.any { it.contains("kind=navi-mode-failed n=1 mode=3") })
+        assertTrue(entries.all { DiagnosticRedactor.redact(it) == it })
+        listOf("synthetic-secret", "private-road", "example.invalid", "Exception", "com.ecarx")
+            .forEach { raw -> assertFalse(entries.any { it.contains(raw) }) }
+    }
 
     private fun await(condition: () -> Boolean) {
         val deadline = System.nanoTime() + 12_000_000_000L
@@ -84,34 +142,129 @@ class Lynk06ClusterLinkTest {
         assertFalse(states.last().showMap)
     }
 
-    @Test fun `projection gate retries without resending a throttled navigation card`() {
+    @Test fun `complete navigation card waits for cluster output then publishes exactly once`() {
+        link.setClusterOutputReady(false)
+        link.setNavigation(true)
+        await { states.lastOrNull()?.showMap == true }
+        link.setGuidance(realGuidance())
+        // 导航开始的模式请求完成后，菜单回调排在 guidance 后，等待 worker 完成。
+        vendor.mode = 1
+        vendor.menuCallback!!.onChangeNaviMode(1)
+        await { states.lastOrNull()?.mode == 1 && states.lastOrNull()?.showMap == true }
+        assertTrue(vendor.navigationInfos.isEmpty())
+        assertEquals(0, vendor.powerOperation.attempts)
+        assertEquals(listOf(1), vendor.notifications.toList())
+        assertTrue(vendor.tbtActive)
+
+        link.setClusterOutputReady(true)
+        await { Lynk06ClusterLink.diagnosticReport().contains("fullNavigationInfoSent=1") }
+        assertEquals(1, vendor.navigationInfos.size)
+        assertEquals(1, vendor.navigationInfos.single().getNavigationStatus())
+        assertEquals(listOf(false to 2), vendor.powerOperation.calls.toList())
+        link.setClusterOutputReady(true)
+        vendor.mode = 2
+        vendor.menuCallback!!.onChangeNaviMode(2)
+        await { states.lastOrNull()?.mode == 2 }
+        assertEquals(1, vendor.navigationInfos.size)
+        assertEquals(1, vendor.powerOperation.attempts)
+    }
+
+    @Test fun `output not ready does not block failed route end card retry or other cleanup`() {
+        link.setNavigation(true)
+        link.setGuidance(realGuidance())
+        await { Lynk06ClusterLink.diagnosticReport().contains("fullNavigationInfoSent=1") }
+        link.setClusterOutputReady(false)
+        vendor.infoFailuresRemaining = 1
+        link.setNavigation(false)
+        await {
+            vendor.endInfoCalls == 1 && vendor.notifications.lastOrNull() == 0 && !vendor.tbtActive &&
+                vendor.presentationSwitches.lastOrNull()?.endsWith(",false") == true &&
+                Lynk06ClusterLink.diagnosticReport().contains("navigationInfoCleanupPending=false")
+        }
+        assertEquals(0, vendor.infoFailuresRemaining)
+        assertEquals(2, vendor.navigationInfos.size)
+        assertEquals(0, vendor.navigationInfos.last().getNavigationStatus())
+        assertEquals(listOf(1, 0), vendor.notifications.toList())
+        assertEquals(1, vendor.tbtStopCalls)
+        assertEquals(listOf(false to 2, true to 2), vendor.powerOperation.calls.toList())
+    }
+
+    @Test fun `output not ready does not block close end card after failed internal power`() {
         vendor.powerOperation.failuresRemaining = 1
         link.setNavigation(true)
         link.setGuidance(realGuidance())
-        await { vendor.powerOperation.attempts == 1 }
-        val sentAt = android.os.SystemClock.elapsedRealtime()
-        link.setGuidance(realGuidance())
-        await { vendor.powerOperation.calls.isNotEmpty() }
-        assertTrue(android.os.SystemClock.elapsedRealtime() - sentAt < 10_000L)
-        assertEquals(1, vendor.navigationInfos.size)
-        assertEquals(listOf(false to 2), vendor.powerOperation.calls.toList())
-        // 用 worker 读菜单作为同步点，确认成功后不重复解除门控。
-        vendor.mode = 1
-        vendor.menuCallback!!.onChangeNaviMode(1)
-        await { states.lastOrNull()?.mode == 1 }
+        await { logs.any { it.contains("接口调用失败 模拟投屏门控失败") } }
+        link.setClusterOutputReady(false)
+        assertTrue(vendor.navigationInfos.isEmpty())
+        link.close()
+        await { vendor.disconnected && vendor.watcher == null }
+        assertEquals(1, vendor.endInfoCalls)
+        assertEquals(0, vendor.navigationInfos.single().getNavigationStatus())
+        assertEquals(listOf(1, 0), vendor.notifications.toList())
+        assertFalse(vendor.tbtActive)
+        assertTrue(vendor.presentationSwitches.last().endsWith(",false"))
+        assertEquals(listOf(true to 2), vendor.powerOperation.calls.toList())
         assertEquals(2, vendor.powerOperation.attempts)
     }
 
-    @Test fun `projection gate waits until a real navigation card succeeds`() {
-        vendor.infoFailuresRemaining = 100
+    @Test fun `firmware projection failure is consumed internally and retried only with a navigation card`() {
+        vendor.powerOperation.failuresRemaining = 1
         link.setNavigation(true)
         link.setGuidance(realGuidance())
-        await { vendor.infoFailuresRemaining < 100 }
+        await { logs.any { it.contains("接口调用失败 模拟投屏门控失败") } }
+        assertEquals(0, vendor.powerOperation.failuresRemaining)
+        assertEquals(1, vendor.powerOperation.attempts)
+        assertEquals(0, vendor.navigationInfos.size)
+        assertEquals(0, vendor.endInfoCalls)
+        assertTrue(vendor.powerOperation.calls.isEmpty())
+        assertTrue(Lynk06ClusterLink.diagnosticReport().contains("fullNavigationInfoSent=0"))
+        val sentAt = android.os.SystemClock.elapsedRealtime()
+        link.setGuidance(realGuidance())
+        await { states.lastOrNull()?.showMap == true }
+        assertTrue(android.os.SystemClock.elapsedRealtime() - sentAt < 10_000L)
+        // 内部 power 故障发生在落卡前；重发成功才记录卡片，而不是反射补偿 power。
+        assertEquals(1, vendor.navigationInfos.size)
+        assertTrue(Lynk06ClusterLink.diagnosticReport().contains("fullNavigationInfoSent=1"))
+        assertEquals(listOf(false to 2), vendor.powerOperation.calls.toList())
+        assertEquals(2, vendor.powerOperation.attempts)
+        link.setGuidance(realGuidance())
+        // 用 worker 读菜单作为同步点，确认同一卡片节流时没有额外 power 调用。
+        vendor.mode = 1
+        vendor.menuCallback!!.onChangeNaviMode(1)
+        await { states.lastOrNull()?.mode == 1 }
+        assertTrue(android.os.SystemClock.elapsedRealtime() - sentAt < 10_000L)
+        assertEquals(1, vendor.navigationInfos.size)
+        assertTrue(Lynk06ClusterLink.diagnosticReport().contains("fullNavigationInfoSent=1"))
+        assertEquals(listOf(false to 2), vendor.powerOperation.calls.toList())
+        assertEquals(2, vendor.powerOperation.attempts)
+    }
+
+    @Test fun `firmware projection gate runs exactly once before recording a complete navigation card`() {
+        link.setNavigation(true)
+        await { states.lastOrNull()?.showMap == true }
+        assertTrue(vendor.navigationInfos.isEmpty())
+        assertEquals(0, vendor.powerOperation.attempts)
+        vendor.infoFailuresRemaining = 100
+        link.setGuidance(realGuidance())
+        await { logs.any { it.contains("接口调用失败 模拟完整卡片发送失败") } }
+        assertTrue(vendor.infoFailuresRemaining < 100)
+        assertTrue(vendor.navigationInfos.isEmpty())
         assertEquals(0, vendor.powerOperation.attempts)
         vendor.infoFailuresRemaining = 0
         link.setGuidance(realGuidance())
-        await { vendor.powerOperation.calls.isNotEmpty() }
+        await { states.lastOrNull()?.showMap == true }
+        assertEquals(1, vendor.navigationInfos.size)
         assertEquals(listOf(false to 2), vendor.powerOperation.calls.toList())
+        assertEquals(1, vendor.powerOperation.attempts)
+        val sentAt = android.os.SystemClock.elapsedRealtime()
+        link.setGuidance(realGuidance())
+        vendor.mode = 1
+        vendor.menuCallback!!.onChangeNaviMode(1)
+        await { states.lastOrNull()?.mode == 1 }
+        assertTrue(android.os.SystemClock.elapsedRealtime() - sentAt < 10_000L)
+        assertEquals(1, vendor.navigationInfos.size)
+        assertEquals(listOf(false to 2), vendor.powerOperation.calls.toList())
+        assertEquals(1, vendor.powerOperation.attempts)
     }
 
     @Test fun `real navigation without complete guidance never sends a synthetic card`() {
@@ -127,7 +280,7 @@ class Lynk06ClusterLinkTest {
         assertTrue(vendor.switchRequests.isEmpty())
         assertTrue(vendor.presentationSwitches.isEmpty())
         link.setNavigation(true)
-        // 原车默认简洁模式；导航开始后先声明投影源，再请求一次地图模式，车机接受即切换。
+        // 替身默认简洁模式；导航开始后先调用投影声明，再请求一次地图模式，不验证物理切换。
         await { states.lastOrNull()?.showMap == true }
         assertEquals(listOf(3), vendor.switchRequests.toList())
         assertEquals(1, vendor.presentationSwitches.size)
@@ -171,6 +324,31 @@ class Lynk06ClusterLinkTest {
         assertEquals(listOf(3, 3), vendor.switchRequests.toList())
     }
 
+    @Test fun `presentation calls report only return and unknown effect for both on and off`() {
+        link.setNavigation(true)
+        await {
+            states.lastOrNull()?.showMap == true &&
+                Lynk06ClusterLink.diagnosticReport().contains("presentationSwitchOn=true") &&
+                logs.any { it.contains("投影声明开启调用返回；来源绑定与效果未知") }
+        }
+        val report = Lynk06ClusterLink.diagnosticReport()
+        assertTrue(report.contains("lastPresentationSwitchSuccess=true"))
+        assertTrue(report.contains("switchFullModeAccepted=true"))
+        assertTrue(report.contains("presentationOption=0"))
+        assertTrue(states.last().showMap)
+        assertTrue(logs.any { it.contains("接口返回 accepted=true；实际模式切换未验证（BX11 该接口为固定值）") })
+
+        link.setNavigation(false)
+        await {
+            Lynk06ClusterLink.diagnosticReport().contains("presentationSwitchOn=false") &&
+                Lynk06ClusterLink.diagnosticReport().contains("projectionCleanupPending=false") &&
+                logs.any { it.contains("投影声明关闭调用返回；来源绑定与效果未知") }
+        }
+        assertTrue(Lynk06ClusterLink.diagnosticReport().contains("lastPresentationSwitchSuccess=true"))
+        val projectionLogs = logs.filter { it.contains("投影声明") || it.contains("请求地图模式") }
+        assertFalse(projectionLogs.any { it.contains("成功") || it.contains("已接受") || it.contains("已绑定") })
+    }
+
     @Test fun `presentation switch failure still sends navigation and is diagnosed`() {
         vendor.failPresentationSwitch = true
         link.setNavigation(true)
@@ -181,6 +359,7 @@ class Lynk06ClusterLinkTest {
         val report = Lynk06ClusterLink.diagnosticReport()
         assertTrue(report.contains("lastPresentationSwitchSuccess=false"))
         assertTrue(report.contains("presentationSwitchOn=false"))
+        assertTrue(logs.any { it.contains("投影声明失败") })
     }
 
     @Test fun `rejected map mode request still shows the map and is diagnosed`() {
@@ -193,6 +372,8 @@ class Lynk06ClusterLinkTest {
         val report = Lynk06ClusterLink.diagnosticReport()
         assertTrue(report.contains("switchFullModeAccepted=false"))
         assertTrue(report.contains("presentationOption=0"))
+        assertTrue(logs.any { it.contains("接口返回 accepted=false；实际模式切换未验证") })
+        assertFalse(logs.any { it.contains("已接受") || it.contains("被拒绝") })
     }
 
     @Test fun `close restores only navigation owned by this connection and releases callbacks`() {
@@ -231,7 +412,10 @@ class Lynk06ClusterLinkTest {
         vendor.infoFailuresRemaining = 1
         link.setNavigation(false)
         await { vendor.notifications.lastOrNull() == 0 && !vendor.tbtActive }
-        await { vendor.endInfoCalls >= 2 && vendor.navigationInfos.last().getNavigationStatus() == 0 }
+        await { vendor.endInfoCalls == 1 && vendor.navigationInfos.last().getNavigationStatus() == 0 }
+        assertEquals(0, vendor.infoFailuresRemaining)
+        assertEquals(1, vendor.endInfoCalls)
+        assertEquals(2, vendor.navigationInfos.size)
         val ended = vendor.navigationInfos.last()
         assertEquals(0, ended.getNavigationStatus())
         assertEquals(0, ended.getNavigationTurnId())
@@ -240,6 +424,8 @@ class Lynk06ClusterLinkTest {
         assertEquals(0L, ended.getETA())
         assertEquals(listOf(1, 0), vendor.notifications.toList())
         assertEquals(1, vendor.tbtStopCalls)
+        assertEquals(listOf(false to 2, true to 2), vendor.powerOperation.calls.toList())
+        assertEquals(2, vendor.powerOperation.attempts)
     }
 
     @Test fun `failed close end card survives a new link and is cleared before reuse`() {
@@ -250,13 +436,21 @@ class Lynk06ClusterLinkTest {
         link.close()
         await { vendor.disconnected && vendor.watcher == null }
         assertTrue(Lynk06ClusterLink.diagnosticReport().contains("navigationInfoCleanupPending=true"))
+        assertEquals(0, vendor.infoFailuresRemaining)
+        assertEquals(0, vendor.endInfoCalls)
+        assertEquals(1, vendor.navigationInfos.size)
+        assertEquals(listOf(false to 2), vendor.powerOperation.calls.toList())
+        assertEquals(1, vendor.powerOperation.attempts)
         link = Lynk06ClusterLink(RuntimeEnvironment.getApplication(), { states.add(it) }, {})
         link.start()
         // 原车调用记录先更新，旧链路状态仍可能是可用；等待新链路发布清理后的诊断快照。
         await { vendor.navigationInfos.last().getNavigationStatus() == 0 && states.lastOrNull()?.available == true &&
             Lynk06ClusterLink.diagnosticReport().contains("navigationInfoCleanupPending=false") }
-        assertEquals(4, vendor.endInfoCalls)
+        assertEquals(1, vendor.endInfoCalls)
+        assertEquals(2, vendor.navigationInfos.size)
         assertTrue(Lynk06ClusterLink.diagnosticReport().contains("navigationInfoCleanupPending=false"))
+        assertEquals(listOf(false to 2, true to 2), vendor.powerOperation.calls.toList())
+        assertEquals(2, vendor.powerOperation.attempts)
     }
 
     @Test fun `route end retries TBT stop after navigation status was cleared`() {
@@ -402,6 +596,13 @@ class Lynk06ClusterLinkTest {
         assertTrue(report.contains("presentationOption=0"))
         assertTrue(report.contains("naviCallbackRegistered=true"))
         assertTrue(report.contains("interactionCallbackRegistered=true"))
+        assertTrue(report.contains("projectionDeclarationEffect=unknown"))
+        assertTrue(report.contains("BX11 setPresentationToDimSwitch 为空实现/no-op；调用返回不代表来源绑定"))
+        assertTrue(report.contains("presentationSwitchOn 为本地调用记账"))
+        assertTrue(report.contains("lastPresentationSwitchSuccess 仅记录调用返回/失败，来源绑定与效果未知"))
+        assertTrue(report.contains("BX11 getShowPresentationOption 固定返回 0；0 不代表物理投影关闭"))
+        assertTrue(report.contains("switchFullModeAccepted 为接口原始返回值"))
+        assertFalse(report.contains("projectionGateReleased"))
         assertNotNull(vendor.naviCallback)
         assertNotNull(vendor.interactionCallback)
     }

@@ -20,7 +20,6 @@ class DimInteraction : IConnectable, IDimMenuInteraction, INaviInteraction {
         @Volatile var attempts = 0
         val calls = CopyOnWriteArrayList<Pair<Boolean, Int>>()
         fun disableScreenProjection(disabled: Boolean, source: Int) {
-            check(navigationInfos.isNotEmpty()) { "完整导航卡片尚未发送" }
             attempts++
             if (failuresRemaining > 0) {
                 failuresRemaining--
@@ -125,12 +124,15 @@ class DimInteraction : IConnectable, IDimMenuInteraction, INaviInteraction {
         notifications.add(status)
     }
     override fun updateNavigationInfo(info: INaviInteraction.INavigationInfo) {
-        if (info.getNavigationStatus() == 0) endInfoCalls++
         if (infoFailuresRemaining > 0) {
             infoFailuresRemaining--
             error("模拟完整卡片发送失败")
         }
+        // BX11 先通过 notifyCallBack 调用 power，成功后才更新导航卡片。
+        val status = info.getNavigationStatus()
+        powerOperation.disableScreenProjection(status == 0, 2)
         navigationInfos.add(info)
+        if (status == 0) endInfoCalls++
     }
     override fun notifyTurnByTurnStarted() { tbtActive = true }
     override fun notifyTurnByTurnStopped() {

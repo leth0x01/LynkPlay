@@ -27,11 +27,15 @@ internal data class Lynk06ClusterDiagnostics(
     val turnByTurnCleanupPending: Boolean = false,
     val projectionCleanupPending: Boolean = false,
     val lastNotifySuccess: Boolean? = null,
+    // 兼容字段名；仅记录 switchNaviMode 原始返回值，不代表实际模式切换。
     val lastSwitchAccepted: Boolean? = null,
+    // 本地调用记账，不代表物理投影开启或来源已绑定。
     val presentationSwitchOn: Boolean = false,
+    // 兼容字段名；true 仅表示调用返回，来源绑定与效果未知；false 表示调用失败。
     val lastPresentationSwitchSuccess: Boolean? = null,
     val naviCallbackRegistered: Boolean = false,
     val interactionCallbackRegistered: Boolean = false,
+    // 原始 getter 值；已核实的 BX11 实现固定返回 0，不代表物理投影关闭。
     val presentationOption: Int? = null,
     val naviMode: Int? = null,
     val showMap: Boolean = false,
@@ -57,7 +61,9 @@ internal class Lynk06ClusterLink(
     @Volatile private var stopped = false
     @Volatile private var closeFinished = false
     @Volatile private var navigationRequested = false
+    @Volatile private var clusterOutputReady = true
     private var predecessor: Lynk06ClusterLink? = null
+    private var diagnosticGeneration = 0L
     private var abiLogged = false
     private var dim: Any? = null
     private var dimClass: Class<*>? = null
@@ -88,6 +94,7 @@ internal class Lynk06ClusterLink(
     private val cleanupJournal = this.context.getSharedPreferences("lynk06-cluster-cleanup", Context.MODE_PRIVATE)
     private var republishNavigation = false
     private var mapModeRequested = false
+    // 仅作本地调用记账，保留原有声明/清理流程，不作为来源绑定或物理效果回执。
     private var presentationSwitchOn = false
     private var guidance: Lynk06NavigationInfo? = null
     private var lastGuidance: Lynk06NavigationInfo? = null
@@ -95,7 +102,6 @@ internal class Lynk06ClusterLink(
     private var guidanceRecoveryPending = false
     private var guidanceRecoveryAttempted = false
     @Volatile private var guidanceSentCount = 0
-    @Volatile private var projectionGateReleased = false
     private val oemGuard = Lynk06OemNavigationGuard(this.context, ::logOnMain)
     private var state = Lynk06ClusterState()
     @Volatile private var lastNotifySuccess: Boolean? = null
@@ -111,7 +117,7 @@ internal class Lynk06ClusterLink(
     fun start() {
         predecessor = activeLink?.takeIf { it !== this && it.stopped && !it.closeFinished }
         activeLink = this
-        Lynk06MapDiagnostics.beginLink(this, ::diagnosticLog)
+        diagnosticGeneration = Lynk06MapDiagnostics.beginLink(this, ::diagnosticLog)
         worker.post { initialize() }
     }
     fun setNavigation(active: Boolean) {
@@ -120,6 +126,11 @@ internal class Lynk06ClusterLink(
         // 画面关闭不等待厂商 Binder；旧的导航进行回调也不能重新打开已结束的地图。
         if (!active) main.post { if (!stopped && !navigationRequested) onState(Lynk06ClusterState()) }
         worker.post { if (!stopped) { navigation = active; refresh() } }
+    }
+    fun setClusterOutputReady(ready: Boolean) {
+        if (clusterOutputReady == ready) return
+        clusterOutputReady = ready
+        worker.post { refresh() }
     }
     fun setGuidance(next: com.shilapi.xcertplay.hud.ClusterTurnGuidance?) {
         worker.post {
@@ -214,7 +225,7 @@ internal class Lynk06ClusterLink(
                 }
             }
             menuClass!!.getMethod("registerDimMenuInteractionCallback", type).invoke(menu, callback)
-            // 原厂导航同时注册导航交互回调和顶层交互回调，DIM 据此认定导航源。
+            // 沿用原厂导航的回调注册调用；调用返回不代表来源已绑定。
             registerNaviInteractionCallback()
             registerInteractionCallback()
             connected = true
@@ -222,18 +233,17 @@ internal class Lynk06ClusterLink(
             worker.removeCallbacks(connectionTimeout)
             reconnectDelayMillis = RETRY_DELAY_MILLIS
             consecutiveFailures = 0
-            // 记录原车投屏选项；只读调用，拒绝时不影响仪表链路。
+            // 只读诊断：已核实的 BX11 getter 固定返回 0，不代表物理投影关闭；失败不影响链路。
             presentationOption = runCatching {
                 dimClass!!.getMethod("getShowPresentationOption").invoke(dim) as Int
             }.getOrNull()
-            // 服务重连后需要重新声明投影源。
+            // 服务重连后重置本地调用记账，保留重新发出投影声明的流程。
             presentationSwitchOn = false
             // 服务重连后重新发布本次导航，停止时仍负责撤销。
             worker.removeCallbacks(reconnect)
             republishNavigation = navigation
             lastGuidance = null
             lastGuidanceMillis = 0L
-            projectionGateReleased = false
             logOnMain("领克仪表：AdaptAPI 已连接")
             captureDiagnostics()
             refresh()
@@ -261,7 +271,6 @@ internal class Lynk06ClusterLink(
                     guidance = null
                     guidanceRecoveryPending = false
                     guidanceRecoveryAttempted = false
-                    projectionGateReleased = false
                 }
             }
             if (!connected) return
@@ -280,7 +289,6 @@ internal class Lynk06ClusterLink(
             }
             if (navigation) {
                 pushNavigationInfo()
-                releaseProjectionGateIfNeeded()
             }
             if (navigation && !mapModeRequested) {
                 mapModeRequested = true
@@ -310,6 +318,8 @@ internal class Lynk06ClusterLink(
 
     /** 只发送真实 iPhone 导航卡片；变化时限流，未变化时每 10 秒续发。 */
     private fun pushNavigationInfo() {
+        // 完整卡片会触发厂商内部投影 power；等待仪表 Surface，不阻塞结束卡片和清理。
+        if (!clusterOutputReady) return
         val info = guidance ?: return
         val now = elapsedRealtime()
         if (lastGuidance != null && now - lastGuidanceMillis < 500L) return
@@ -346,21 +356,6 @@ internal class Lynk06ClusterLink(
         lastNavigationInfoStatus = info.navigationStatus
     }
 
-    private fun releaseProjectionGateIfNeeded() {
-        // 当前连接已成功发送真实卡片后才解除门控，失败重试不受卡片节流影响。
-        if (lastGuidance != null && !projectionGateReleased) {
-            runCatching {
-                // 本车字段属于 NaviInteractionImpl，而非顶层 DimInteractionImpl。
-                val field = navi!!.javaClass.getDeclaredField("mPowerOperation").apply { isAccessible = true }
-                val power = field.get(if (java.lang.reflect.Modifier.isStatic(field.modifiers)) null else navi)
-                    ?: error("BX11 power service unavailable")
-                power.javaClass.getMethod("disableScreenProjection", Boolean::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType).invoke(power, false, 2)
-                projectionGateReleased = true
-            }.onFailure { logOnMain("领克仪表：解除投屏门控失败 ${it.cause?.message ?: it.message}") }
-        }
-    }
-
     /** 与实车 XSFNaviService 一致：1 为导航成功进行，0 为未导航。 */
     private fun notifyNavigation(active: Boolean) {
         if (active) {
@@ -379,22 +374,24 @@ internal class Lynk06ClusterLink(
         logOnMain("领克仪表：导航状态=${if (active) "进行中" else "结束"}")
     }
 
-    /** 请求仪表切到地图模式；车机可拒绝，失败只记录，不影响导航状态链路。 */
+    /** 保留地图模式请求及原始返回值；BX11 固定返回 true，实际模式切换未验证。 */
     private fun switchNaviMode(mode: Int): Boolean {
         return try {
             val accepted = menuClass!!.getMethod("switchNaviMode", Int::class.javaPrimitiveType)
                 .invoke(menu, mode) as Boolean
             lastSwitchAccepted = accepted
-            logOnMain("领克仪表：请求地图模式 ${if (accepted) "已接受" else "被拒绝"}")
+            Lynk06MapDiagnostics.naviModeCall(diagnosticGeneration, mode, accepted)
+            logOnMain("领克仪表：请求地图模式接口返回 accepted=$accepted；实际模式切换未验证（BX11 该接口为固定值）")
             accepted
         } catch (error: Throwable) {
             lastSwitchAccepted = null
+            Lynk06MapDiagnostics.naviModeCall(diagnosticGeneration, mode, null)
             logOnMain("领克仪表：请求地图模式失败 ${error.cause?.message ?: error.message}")
             false
         }
     }
 
-    /** 原车导航用 setPresentationToDimSwitch 把仪表投影绑定到自己包名；导航期间用本应用包名做同样声明。 */
+    /** 沿用原车导航的投影声明调用；已核实的 BX11 实现为空操作，不能据此认定来源绑定。 */
     private fun claimPresentationSwitch() {
         if (!presentationSwitchOn) {
             projectionCleanupPending = true
@@ -410,14 +407,16 @@ internal class Lynk06ClusterLink(
                 .invoke(dim, 1, context.packageName, context.packageName, on)
             presentationSwitchOn = on
             lastPresentationSwitchSuccess = true
-            logOnMain("领克仪表：投影声明${if (on) "开启" else "关闭"}成功")
-            // 声明后重读投屏选项，观察原车状态是否随之变化。
+            Lynk06MapDiagnostics.projectionCall(diagnosticGeneration, on, returned = true)
+            logOnMain("领克仪表：投影声明${if (on) "开启" else "关闭"}调用返回；来源绑定与效果未知")
+            // 保留声明后的只读诊断；BX11 getter 固定返回 0，不代表物理投影关闭。
             presentationOption = runCatching {
                 dimClass!!.getMethod("getShowPresentationOption").invoke(dim) as Int
             }.getOrElse { presentationOption }
             return true
         } catch (error: Throwable) {
             lastPresentationSwitchSuccess = false
+            Lynk06MapDiagnostics.projectionCall(diagnosticGeneration, on, returned = false)
             logOnMain("领克仪表：投影声明失败 ${error.cause?.message ?: error.message}")
             return false
         }
@@ -655,9 +654,13 @@ internal class Lynk06ClusterLink(
                 appendLine("navigationInfoCleanupPending=${d.navigationInfoCleanupPending} lastNavigationInfoStatus=${activeLink?.lastNavigationInfoStatus}")
                 appendLine("naviMode=${d.naviMode} showMap=${d.showMap} switchFullModeAccepted=${d.lastSwitchAccepted}")
                 appendLine("presentationOption=${d.presentationOption} presentationSwitchOn=${d.presentationSwitchOn} lastPresentationSwitchSuccess=${d.lastPresentationSwitchSuccess}")
+                appendLine("projectionDeclarationEffect=unknown（BX11 setPresentationToDimSwitch 为空实现/no-op；调用返回不代表来源绑定）")
+                appendLine("presentationSwitchOn 为本地调用记账；lastPresentationSwitchSuccess 仅记录调用返回/失败，来源绑定与效果未知")
+                appendLine("presentationOption 为原始 getter 值（BX11 getShowPresentationOption 固定返回 0；0 不代表物理投影关闭）")
+                appendLine("switchFullModeAccepted 为接口原始返回值（BX11 switchNaviMode 固定返回 true；实际模式切换未验证）")
                 appendLine("naviCallbackRegistered=${d.naviCallbackRegistered} interactionCallbackRegistered=${d.interactionCallbackRegistered}")
                 appendLine("reconnectAttempts=${d.reconnectAttempts} consecutiveFailures=${d.consecutiveFailures}")
-                appendLine("fullNavigationInfoSent=${activeLink?.guidanceSentCount ?: 0} projectionGateReleased=${activeLink?.projectionGateReleased}")
+                appendLine("fullNavigationInfoSent=${activeLink?.guidanceSentCount ?: 0}")
                 append("lastError=${d.lastError ?: "none"}")
             }
         }
