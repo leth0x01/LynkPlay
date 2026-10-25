@@ -2,7 +2,7 @@
 
 适用车辆：2023 款领克 06 燃油版，BX11 / IHU514G / xecarx / Android 9。
 
-当前源码版本为 **LynkPlay 0.2.6（versionCode 57）**，使用 BX11 平台签名并声明 `android.uid.system`，安装标识为：
+当前源码版本为 **LynkPlay 0.2.7（versionCode 59）**，使用 BX11 平台签名并声明 `android.uid.system`，安装标识为：
 
 ```text
 com.leth0x01.lynkplay

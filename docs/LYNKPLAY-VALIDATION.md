@@ -1,5 +1,20 @@
 # LynkPlay 验证记录
 
+## 2026-10-26：USB 与地图权限直接授权
+
+用户反馈点击「设置 USB 与地图权限」后进入权限与连接帮助，未直接开启无障碍。代码检查确认原流程无条件先连接本地 ADB，未使用系统 UID 构建已有的系统权限。
+
+本次增加用户主动点击后的直接授权路径：系统 UID 构建声明 `WRITE_SECURE_SETTINGS` 和 `MANAGE_APP_OPS_MODES`；具备对应权限时追加本应用的 USB 无障碍服务、开启无障碍全局开关，并设置本应用的使用情况与悬浮窗 AppOps。保留其他无障碍服务；逐项检查实际权限，只对仍未完成的项使用原有 ADB 流程。进度与确认文案同步更新。
+
+验证结果：
+
+- `UsbPermissionSetupTest` 30 项通过，覆盖直接授权、Android 9/10 的系统接口、已有权限时跳过 ADB、部分授权后补足、异常回退、取消及保留其他服务。
+- common 1827 项、home 38 项测试通过；mobile/home/maphost 的 Debug Lint 与构建通过。
+- 完整 CI 命令已执行；shared 1774 项中失败 2 项、跳过 1 项。失败为 `ScreenStreamAdmissionTest.wrongPeerIsRejectedButListenerSurvives` 和 `AirPlayAdmissionBudgetTest.ninthPeerIsRejectedAcrossListenersAndExpiredSlotsCanBeReused`，均依赖 `127.0.0.2`。本机独立 Socket 检查返回 `Can't assign requested address`。
+- 本地 Gradle 起初选中了缺少 `jlink` 的 VS Code JRE；指定完整 Homebrew JDK 25 后完成上述检查。
+
+仍需使用更新后的正式系统 UID 包实车复验权限开启及服务绑定。
+
 ## 2026-10-23：非系统 UID 仪表地图与首次授权
 
 在 2023 款领克 06 燃油版（BX11 / IHU514G / xecarx / Android 9、762 固件）使用普通 UID，用户确认物理仪表可以显示 CarPlay 地图。证据为本地 `.private/diplay-report 11.txt` 和构建校验记录。
@@ -221,7 +236,7 @@ ZIP CRC 与采集清单中的 313 条本地 SHA-256 全部通过；5 个目标�
 **已定位的实车缺陷**
 
 - 在车机设置里启用 LynkPlay 无障碍服务会使设置应用崩溃（OEM `AccessibilityServiceWarning` 弹窗空指针，
-  与本应用声明无关）；应用内已提供经 ADB 启用的途径，不要使用设置界面。
+  与本应用声明无关）；不要使用设置界面。应用内授权入口现优先使用已有系统权限直接开启，权限不足时使用 ADB，见 2026-10-26 记录。
 - 原厂 `com.neusoft.carplay` 未出现在 `pm path`；不能据此断言不存在。
 
 ECARX 输入路径的调查过程、映射表与不采用理由见

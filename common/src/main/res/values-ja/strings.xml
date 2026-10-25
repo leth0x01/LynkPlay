@@ -617,12 +617,12 @@
     <string name="launcher_map_sharing">他のランチャーと地図を共有</string>
     <string name="launcher_map_sharing_description">LynkPlayに対応するランチャーは、メーター地図を自身のホーム画面内にリアルタイム表示できます。車載端末上のほかのアプリも地図へのアクセスを要求できるようになるため、初期状態ではオフです。詳細はdocs/LAUNCHER_INTEGRATION.mdを参照してください。</string>
     <string name="usb_auto_confirm_status_on">USBダイアログの自動承認：有効</string>
-    <string name="usb_auto_confirm_dialog_msg">USB権限の自動承認にはユーザー補助サービスが必要です。車載端末によってはシステムのユーザー補助設定画面を開けません。\n\nこの設定では、ホーム画面への地図表示に必要な「使用状況へのアクセス」と「他のアプリの上に表示する権限」も要求します。既存のユーザー補助サービスは維持されます。\n\nこれら3つの権限をローカルADB経由で適用しますか？</string>
+    <string name="usb_auto_confirm_dialog_msg">USB権限の自動承認にはユーザー補助サービスが必要です。\n\nこの設定では、ホーム画面への地図表示に必要な「使用状況へのアクセス」と「他のアプリの上に表示する権限」も要求します。既存のユーザー補助サービスは維持されます。既存のシステム権限で直接設定し、必要な場合のみローカルADBを使用します。\n\nこれら3つの権限を適用しますか？</string>
     <string name="usb_auto_confirm_active_hint">✓ ユーザー補助サービスが有効です（USB確認を自動承認）</string>
     <string name="btn_auto_apply_permissions">USBと地図の権限を設定</string>
     <string name="btn_permissions_ready">USB・使用状況・重ね合わせの権限を確認済み ✓</string>
-    <string name="auto_grant_title">ローカルADBで権限を設定しています…</string>
-    <string name="auto_grant_msg">ローカルADB経由でUSBのユーザー補助、使用状況、重ね合わせの権限を要求します。システムにデバッグ確認が表示されたら許可してください。キャンセルすると設定を中止します。</string>
+    <string name="auto_grant_title">権限を設定しています…</string>
+    <string name="auto_grant_msg">USBのユーザー補助、使用状況、重ね合わせの権限を要求します。既存のシステム権限で直接設定し、必要な場合のみローカルADBを使用します。デバッグ確認が表示されたら許可してください。キャンセルすると以降の要求を中止します。付与済みの権限は維持されます。</string>
     <string name="auto_grant_success_title">権限の自動設定に成功しました</string>
     <string name="auto_grant_success_msg">以下を設定しました。\n✓ ユーザー補助サービス（USB確認の自動承認）\n✓ 使用状況の検出（ホーム以外で地図カードを自動非表示）\n✓ 他のアプリの上への表示</string>
     <string name="auto_grant_confirm_title">画面でADBの確認を許可してください</string>

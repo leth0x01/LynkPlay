@@ -611,12 +611,12 @@
     <string name="launcher_map_sharing">Condividi la mappa in tempo reale con altri launcher</string>
     <string name="launcher_map_sharing_description">I launcher che supportano LynkPlay possono mostrare la mappa del cruscotto in tempo reale nella propria schermata Home. Disattivato per impostazione predefinita, perché altrimenti qualsiasi app sulla head unit potrebbe richiedere la mappa. Vedi docs/LAUNCHER_INTEGRATION.md.</string>
     <string name="usb_auto_confirm_status_on">Conferma automatica della finestra USB: attiva</string>
-    <string name="usb_auto_confirm_dialog_msg">La conferma automatica richiede il Servizio di accessibilità. Molte head unit non mostrano le impostazioni di accessibilità del sistema.\n\nQuesta configurazione richiede anche l’accesso ai dati di utilizzo e il permesso di visualizzare sopra altre app per la mappa nella schermata Home. I servizi di accessibilità esistenti vengono mantenuti.\n\nApplicare questi tre permessi tramite ADB locale?</string>
+    <string name="usb_auto_confirm_dialog_msg">La conferma automatica richiede il Servizio di accessibilità.\n\nQuesta configurazione richiede anche l’accesso ai dati di utilizzo e il permesso di visualizzare sopra altre app per la mappa nella schermata Home. I servizi di accessibilità esistenti vengono mantenuti. Usa direttamente i privilegi di sistema esistenti e ADB locale solo se necessario.\n\nApplicare questi tre permessi?</string>
     <string name="usb_auto_confirm_active_hint">✓ Il Servizio di accessibilità è attivo (la richiesta USB verrà confermata automaticamente)</string>
     <string name="btn_auto_apply_permissions">Configura i permessi USB e mappa</string>
     <string name="btn_permissions_ready">Permessi USB, utilizzo e sovrapposizione verificati ✓</string>
-    <string name="auto_grant_title">Configurazione dei permessi tramite ADB locale...</string>
-    <string name="auto_grant_msg">Richiesta dei permessi di accessibilità USB, accesso ai dati di utilizzo e sovrapposizione tramite ADB locale. Approva la richiesta di debug di sistema se compare. Annulla interrompe le richieste successive; i permessi già concessi restano attivi.</string>
+    <string name="auto_grant_title">Configurazione dei permessi...</string>
+    <string name="auto_grant_msg">Richiesta dei permessi di accessibilità USB, accesso ai dati di utilizzo e sovrapposizione. Usa direttamente i privilegi di sistema esistenti e ADB locale solo se necessario. Approva la richiesta di debug se compare. Annulla interrompe le richieste successive; i permessi già concessi restano attivi.</string>
     <string name="auto_grant_success_title">Concessione automatica riuscita!</string>
     <string name="auto_grant_success_msg">Configurati con successo:\n✓ Servizio di accessibilità (conferma automatica USB)\n✓ Rilevamento in primo piano (nascondi automaticamente la mappa mobile quando esci dalla Home)\n✓ Finestra di avviso di sistema</string>
     <string name="auto_grant_confirm_title">Conferma ADB sullo schermo</string>

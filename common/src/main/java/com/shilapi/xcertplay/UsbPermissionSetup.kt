@@ -1,7 +1,12 @@
 package com.shilapi.xcertplay
 
+import android.app.AppOpsManager
+import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Process
 import android.provider.Settings
+import android.util.Log
 import com.shilapi.xcertplay.adb.AdbKeys
 import com.shilapi.xcertplay.adb.LocalAdb
 import java.io.Closeable
@@ -49,9 +54,47 @@ internal object UsbPermissionSetup {
             verified.size == Permission.entries.size && verified.values.all { it }
     }
 
+    /** 仅由用户主动授权流程调用；普通安装缺少管理权限时仍使用 ADB。 */
+    internal fun grantDirect(context: Context, permission: Permission) {
+        when (permission) {
+            Permission.ACCESSIBILITY -> {
+                if (context.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") !=
+                    PackageManager.PERMISSION_GRANTED) return
+                synchronized(accessibilityLock) {
+                    val resolver = context.contentResolver
+                    val current = Settings.Secure.getString(resolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                    val services = current?.takeUnless { it.isBlank() || it == "null" }?.split(':').orEmpty()
+                    check(services.all { ComponentName.unflattenFromString(it) != null }) {
+                        "无法读取有效的无障碍服务列表"
+                    }
+                    val target = ComponentName(context, UsbAutoConfirmService::class.java)
+                    val updated = if (services.any { ComponentName.unflattenFromString(it) == target }) services
+                        else services + target.flattenToString()
+                    check(Settings.Secure.putString(resolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                        updated.joinToString(":"))) { "无法保存无障碍服务列表" }
+                    check(Settings.Secure.putInt(resolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)) {
+                        "无法开启无障碍服务"
+                    }
+                }
+            }
+            Permission.USAGE, Permission.OVERLAY -> {
+                if (context.checkSelfPermission("android.permission.MANAGE_APP_OPS_MODES") !=
+                    PackageManager.PERMISSION_GRANTED) return
+                val appOps = context.getSystemService(AppOpsManager::class.java)
+                val op = if (permission == Permission.USAGE) AppOpsManager.OPSTR_GET_USAGE_STATS
+                    else AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW
+                // 平台签名安装可调用系统 AppOps 接口；拒绝或不可用时由 Operation 回退到 ADB。
+                AppOpsManager::class.java.getMethod("setMode", String::class.java, Int::class.javaPrimitiveType,
+                    String::class.java, Int::class.javaPrimitiveType)
+                    .invoke(appOps, op, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+            }
+        }
+    }
+
     class Operation(
         private val context: Context,
         private val factory: () -> Client = { AdbClient(context) },
+        private val directGrant: (Permission) -> Unit = { grantDirect(context, it) },
         private val granted: (Permission) -> Boolean = { it.granted(context) },
     ) {
         private val cancelled = AtomicBoolean(false)
@@ -69,6 +112,17 @@ internal object UsbPermissionSetup {
             var access = LocalAdb.Access.UNREACHABLE
             val failed = mutableSetOf<Permission>()
             if (isCancelled) return Result(access, emptyMap())
+            for (permission in Permission.entries) {
+                if (isCancelled) return Result(access, emptyMap())
+                if (!granted(permission)) {
+                    runCatching { directGrant(permission) }.onFailure {
+                        Log.w("LynkPlay-Permissions", "直接授权失败：$permission，将尝试 ADB", it)
+                    }
+                }
+            }
+            if (isCancelled) return Result(access, emptyMap())
+            val directVerified = Permission.entries.associateWith { granted(it) }
+            if (directVerified.values.all { it }) return Result(LocalAdb.Access.READY, directVerified)
             runCatching {
                 factory().use { adb ->
                     synchronized(lock) {

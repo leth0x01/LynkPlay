@@ -2,13 +2,13 @@
 
 A [DiPlay](https://github.com/shihabal3amri/DiPlay) fork targeting the **2023 Lynk & Co 06 petrol model with an Android 9 head unit**. [中文说明](README.zh-CN.md).
 
-The current LynkPlay version is **0.2.6** (versionCode 57). This branch now incorporates DiPlay 0.2.21; see the [upstream release notes](docs/RELEASE-NOTES-0.2.21.md).
+The current LynkPlay version is **0.2.7** (versionCode 59). This branch now incorporates DiPlay 0.2.21; see the [upstream release notes](docs/RELEASE-NOTES-0.2.21.md).
 
 Vehicle feedback confirms that both wired and wireless CarPlay connect on the target head unit. In the previous build, steering-wheel music controls stopped working when car Bluetooth was disconnected. This version adds a client for the vehicle media center. A 2026-10-16 field capture on a 2023 Lynk 06 verifies the media controls, Siri on the voice key, the wired CarPlay map on the instrument cluster and USB replug recovery; see the [validation record](docs/LYNKPLAY-VALIDATION.md).
 
 LynkPlay uses the BX11 platform signature and `android.uid.system` to preserve the existing permission experience and upgrade compatibility. Vehicle validation on 2026-10-23 confirmed that the Dashboard CarPlay map also works without the system UID on BX11 / IHU514G firmware 762. The system UID is not a prerequisite for the map; it affects permission handling. This validation retained platform signing. See the [validation record](docs/LYNKPLAY-VALIDATION.md).
 
-This update improves in-app installation, removes its ADB dependency, and asks for confirmation before closing LynkPlay and interrupting CarPlay. If an older version reports an APK parsing error, open the downloaded APK in the car's file manager and install over the existing app without uninstalling. Emulator upgrade testing has passed; Android 9 vehicle acceptance remains pending. See the [LynkPlay 0.2.6 release notes](docs/LYNKPLAY-RELEASE-NOTES-0.2.6.md), [vehicle testing guide](docs/LYNKPLAY-CAR-TEST.md), and [validation record](docs/LYNKPLAY-VALIDATION.md).
+This update improves the startup timing of the instrument-cluster CarPlay map, expands the diagnostics, and uses existing system privileges to enable USB and map permissions before trying local ADB. See the [LynkPlay 0.2.7 release notes](docs/LYNKPLAY-RELEASE-NOTES-0.2.7.md), [vehicle testing guide](docs/LYNKPLAY-CAR-TEST.md), and [validation record](docs/LYNKPLAY-VALIDATION.md).
 
 ## Build and install
 

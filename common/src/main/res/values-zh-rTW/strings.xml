@@ -695,10 +695,10 @@
     <string name="auto_grant_confirm_msg">尚未確認 ADB 授權。如果車機顯示「允許 USB 偵錯？」提示，請允許。\n\n請勾選「一律允許」並點選「確定」，再按一次此按鈕以完成設定。</string>
     <string name="auto_grant_confirm_title">請在車機螢幕上確認 ADB 授權</string>
     <string name="auto_grant_incomplete">未能驗證所有要求的權限。請檢查下方各項狀態；啟用網路 ADB 後重試，或手動設定。已授予的權限會保留。</string>
-    <string name="auto_grant_msg">正在透過本機 ADB 申請 USB 無障礙服務、使用情況存取權和顯示在其他應用程式上層的權限。如出現系統偵錯授權提示，請允許。取消會停止後續申請；已授予的權限仍會保留。</string>
+    <string name="auto_grant_msg">正在申請 USB 無障礙服務、使用情況存取權和顯示在其他應用程式上層的權限。優先使用既有系統權限直接開啟；權限不足時再透過本機 ADB 申請。如出現系統偵錯授權提示，請允許。取消會停止後續申請；已授予的權限仍會保留。</string>
     <string name="auto_grant_success_msg">已成功設定：\n✓ 無障礙服務（自動確認 USB 提示）\n✓ 前景偵測（離開主畫面時自動隱藏浮動地圖）\n✓ 顯示在其他應用程式上層</string>
     <string name="auto_grant_success_title">自動授權成功！</string>
-    <string name="auto_grant_title">正在透過本機 ADB 設定權限…</string>
+    <string name="auto_grant_title">正在設定權限…</string>
     <string name="btn_auto_apply_permissions">設定 USB 與地圖權限</string>
     <string name="btn_open_accessibility_setting">開啟系統無障礙設定</string>
     <string name="btn_open_overlay_setting">開啟系統的顯示在其他應用程式上層設定</string>
@@ -761,7 +761,7 @@
     <string name="split_screen_areas_description">車機以分割畫面顯示 LynkPlay 時，CarPlay 會依視窗大小重新繪製畫面，避免縮小後出現黑邊；返回全螢幕時也無須重新連線。首次使用時會記住視窗大小，從下次連線起即可完全貼合。若程式列設為「自動」，CarPlay 會將其放在底部。下次連線時生效。</string>
     <string name="this_head_unit_has_no_image_picker">此車機沒有圖片選擇器。</string>
     <string name="usb_auto_confirm_active_hint">✓ 無障礙服務已啟用（將自動確認 USB 提示）</string>
-    <string name="usb_auto_confirm_dialog_msg">自動確認需要無障礙服務。許多車機未提供系統無障礙設定。\n\n此設定也會為主畫面地圖申請使用情況存取權及顯示在其他應用程式上層的權限。現有無障礙服務會保留。\n\n要透過本機 ADB 授予這三項權限嗎？</string>
+    <string name="usb_auto_confirm_dialog_msg">自動確認需要無障礙服務。\n\n此設定也會為主畫面地圖申請使用情況存取權及顯示在其他應用程式上層的權限。現有無障礙服務會保留。優先使用既有系統權限直接開啟；權限不足時再透過本機 ADB 申請。\n\n要申請這三項權限嗎？</string>
     <string name="usb_auto_confirm_status_on">USB 提示自動確認：已啟用</string>
     <string name="settings_interface_size">介面大小</string>
     <string name="settings_interface_size_auto">自動</string>

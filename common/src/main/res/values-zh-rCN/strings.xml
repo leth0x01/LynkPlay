@@ -580,12 +580,12 @@
     <string name="launcher_map_sharing">与其他启动器共享实时地图</string>
     <string name="launcher_map_sharing_description">支持 LynkPlay 的启动器可以在自己的主屏幕中显示实时仪表盘地图。默认关闭，因为开启后车机上的任何应用都可以请求该地图。详见 docs/LAUNCHER_INTEGRATION.md。</string>
     <string name="usb_auto_confirm_status_on">USB 弹窗自动确认：已开启</string>
-    <string name="usb_auto_confirm_dialog_msg">开启自动确认需要无障碍服务支持。比亚迪车机通常无法直接从系统设置中开启。\n\n此次设置还会为桌面地图申请使用情况访问权限和悬浮窗权限，并保留现有无障碍服务。\n\n是否通过车机本地 ADB 申请这三项权限？</string>
+    <string name="usb_auto_confirm_dialog_msg">开启自动确认需要无障碍服务支持。\n\n此次设置还会为桌面地图申请使用情况访问权限和悬浮窗权限，并保留现有无障碍服务。优先使用已有系统权限直接开启；权限不足时再通过本地 ADB 申请。\n\n是否申请这三项权限？</string>
     <string name="usb_auto_confirm_active_hint">✓ 无障碍服务已激活（连接 iPhone 时将自动确认）</string>
     <string name="btn_auto_apply_permissions">设置 USB 与地图权限</string>
     <string name="btn_permissions_ready">USB、使用情况与悬浮窗权限已验证 ✓</string>
-    <string name="auto_grant_title">正在通过车载 ADB 自动配置权限...</string>
-    <string name="auto_grant_msg">正在通过本地 ADB 申请 USB 无障碍、使用情况访问与悬浮窗权限。如出现调试授权弹窗，请允许。取消会停止后续请求，已授予的权限仍然保留。</string>
+    <string name="auto_grant_title">正在配置权限...</string>
+    <string name="auto_grant_msg">正在申请 USB 无障碍、使用情况访问与悬浮窗权限。优先使用已有系统权限直接开启；权限不足时再通过本地 ADB 申请。如出现调试授权弹窗，请允许。取消会停止后续请求，已授予的权限仍然保留。</string>
     <string name="auto_grant_success_title">🎉 自动授权成功！</string>
     <string name="auto_grant_success_msg">已成功自动开启：\n✓ 无障碍服务（USB 弹窗自动确认）\n✓ 桌面与前台感知（离开桌面自动隐藏悬浮地图）\n✓ 悬浮窗显示权限</string>
     <string name="auto_grant_confirm_title">请确认车机调试授权</string>

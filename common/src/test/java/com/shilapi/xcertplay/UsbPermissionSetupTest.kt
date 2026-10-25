@@ -1,7 +1,10 @@
 package com.shilapi.xcertplay
 
 import android.app.AlertDialog
+import android.app.AppOpsManager
+import android.content.ComponentName
 import android.os.Looper
+import android.os.Process
 import android.provider.Settings
 import com.shilapi.xcertplay.adb.LocalAdb
 import java.io.File
@@ -30,6 +33,8 @@ class UsbPermissionSetupTest {
         Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, null)
         Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
         ShadowSettings.setCanDrawOverlays(false)
+        shadowOf(context).denyPermissions("android.permission.WRITE_SECURE_SETTINGS",
+            "android.permission.MANAGE_APP_OPS_MODES")
     }
 
     @Test fun listedServiceWithoutGlobalAccessibilityIsNotVerified() {
@@ -38,6 +43,157 @@ class UsbPermissionSetupTest {
         assertFalse(UsbPermissionSetup.Permission.ACCESSIBILITY.granted(context))
         Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
         assertTrue(UsbPermissionSetup.Permission.ACCESSIBILITY.granted(context))
+    }
+
+    @Test fun existingPermissionsDoNotRequireAnAdbConnection() {
+        var created = false
+        val operation = UsbPermissionSetup.Operation(context, { created = true; FakeClient() }) { true }
+        assertTrue(operation.run().complete)
+        assertFalse(created)
+    }
+
+    @Test fun directGrantsFinishWithoutCreatingAnAdbClient() {
+        val allowed = mutableSetOf<UsbPermissionSetup.Permission>()
+        var created = false
+        val operation = UsbPermissionSetup.Operation(context,
+            factory = { created = true; FakeClient() },
+            directGrant = { allowed += it }, granted = { it in allowed })
+        val result = operation.run()
+        assertTrue(result.complete)
+        assertEquals(permissions.toSet(), allowed)
+        assertFalse(created)
+    }
+
+    @Test fun onlyMissingPermissionsUseAdbAfterPartialDirectGrants() {
+        val allowed = mutableSetOf<UsbPermissionSetup.Permission>()
+        val client = FakeClient().apply { onCommand = { allowed += UsbPermissionSetup.Permission.OVERLAY } }
+        val operation = UsbPermissionSetup.Operation(context, { client },
+            directGrant = { if (it != UsbPermissionSetup.Permission.OVERLAY) allowed += it },
+            granted = { it in allowed })
+        assertTrue(operation.run().complete)
+        assertEquals(1, client.commands.size)
+        assertTrue(client.commands.single().contains("SYSTEM_ALERT_WINDOW"))
+    }
+
+    @Test fun directGrantExceptionFallsBackToVerifiedAdbGrants() {
+        val allowed = mutableSetOf<UsbPermissionSetup.Permission>()
+        val client = FakeClient().apply { onCommand = { allowed += permissions[commands.size - 1] } }
+        val operation = UsbPermissionSetup.Operation(context, { client },
+            directGrant = { throw SecurityException("系统拒绝直接授权") }, granted = { it in allowed })
+        assertTrue(operation.run().complete)
+        assertEquals(3, client.commands.size)
+    }
+
+    @Test fun unverifiedDirectGrantsStillRequireAdbAndNeverClaimSuccess() {
+        val client = FakeClient().apply { access = LocalAdb.Access.UNREACHABLE }
+        val operation = UsbPermissionSetup.Operation(context, { client }, directGrant = {}, granted = { false })
+        val result = operation.run()
+        assertFalse(result.complete)
+        assertEquals(LocalAdb.Access.UNREACHABLE, result.access)
+        assertTrue(client.closed)
+    }
+
+    @Test fun cancellingDirectGrantsStopsBeforeAdbAndFurtherGrants() {
+        var created = false
+        val attempted = mutableListOf<UsbPermissionSetup.Permission>()
+        lateinit var operation: UsbPermissionSetup.Operation
+        operation = UsbPermissionSetup.Operation(context,
+            factory = { created = true; FakeClient() },
+            directGrant = { attempted += it; operation.cancel() }, granted = { false })
+        val result = operation.run()
+        assertFalse(result.complete)
+        assertTrue(result.verified.isEmpty())
+        assertEquals(listOf(UsbPermissionSetup.Permission.ACCESSIBILITY), attempted)
+        assertFalse(created)
+    }
+
+    @Test @Config(sdk = [28, 29])
+    fun directAccessibilityGrantPreservesOtherServicesAndEnablesGlobalSwitch() {
+        shadowOf(context).grantPermissions("android.permission.WRITE_SECURE_SETTINGS")
+        val other = "car.package/.Service"
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, other)
+        UsbPermissionSetup.grantDirect(context, UsbPermissionSetup.Permission.ACCESSIBILITY)
+        val target = ComponentName(context, UsbAutoConfirmService::class.java).flattenToString()
+        assertEquals("$other:$target", Settings.Secure.getString(context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES))
+        assertTrue(UsbPermissionSetup.Permission.ACCESSIBILITY.granted(context))
+        UsbPermissionSetup.grantDirect(context, UsbPermissionSetup.Permission.ACCESSIBILITY)
+        assertEquals("$other:$target", Settings.Secure.getString(context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES))
+    }
+
+    @Test fun directAccessibilityGrantDoesNotDuplicateShortComponentNames() {
+        shadowOf(context).grantPermissions("android.permission.WRITE_SECURE_SETTINGS")
+        val serviceContext = object : android.content.ContextWrapper(context) {
+            override fun getPackageName() = "com.shilapi.xcertplay"
+        }
+        val short = ComponentName(serviceContext, UsbAutoConfirmService::class.java).flattenToShortString()
+        assertTrue(short.contains("/."))
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, short)
+        UsbPermissionSetup.grantDirect(serviceContext, UsbPermissionSetup.Permission.ACCESSIBILITY)
+        assertEquals(short, Settings.Secure.getString(context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES))
+    }
+
+    @Test fun directAccessibilityGrantRejectsMalformedListsWithoutWriting() {
+        shadowOf(context).grantPermissions("android.permission.WRITE_SECURE_SETTINGS")
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            "Permission denied")
+        assertThrows(IllegalStateException::class.java) {
+            UsbPermissionSetup.grantDirect(context, UsbPermissionSetup.Permission.ACCESSIBILITY)
+        }
+        assertEquals("Permission denied", Settings.Secure.getString(context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES))
+        assertEquals(0, Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0))
+    }
+
+    @Test @Config(sdk = [28, 29])
+    fun directAppOpsGrantOnlyChangesThisAppsRequestedOps() {
+        shadowOf(context).grantPermissions("android.permission.MANAGE_APP_OPS_MODES")
+        val appOps = context.getSystemService(AppOpsManager::class.java)
+        val otherUid = Process.myUid() + 1
+        val otherPackage = "other.package"
+        shadowOf(appOps).setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, otherUid, otherPackage, AppOpsManager.MODE_IGNORED)
+        shadowOf(appOps).setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName,
+            AppOpsManager.MODE_IGNORED)
+        shadowOf(appOps).setMode(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, Process.myUid(), context.packageName,
+            AppOpsManager.MODE_IGNORED)
+        UsbPermissionSetup.grantDirect(context, UsbPermissionSetup.Permission.USAGE)
+        assertTrue(UsbPermissionSetup.Permission.USAGE.granted(context))
+        assertEquals(AppOpsManager.MODE_IGNORED, appOps.checkOpNoThrow(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,
+            Process.myUid(), context.packageName))
+        UsbPermissionSetup.grantDirect(context, UsbPermissionSetup.Permission.OVERLAY)
+        assertEquals(AppOpsManager.MODE_ALLOWED, appOps.checkOpNoThrow(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,
+            Process.myUid(), context.packageName))
+        assertEquals(AppOpsManager.MODE_IGNORED, appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
+            otherUid, otherPackage))
+    }
+
+    @Test fun systemPermissionEnablesAccessibilityWithoutAdbWhenMapPermissionsAreReady() {
+        shadowOf(context).grantPermissions("android.permission.WRITE_SECURE_SETTINGS")
+        ShadowSettings.setCanDrawOverlays(true)
+        val appOps = context.getSystemService(AppOpsManager::class.java)
+        shadowOf(appOps).setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName,
+            AppOpsManager.MODE_ALLOWED)
+        var created = false
+        val operation = UsbPermissionSetup.Operation(context, factory = { created = true; FakeClient() })
+        assertTrue(operation.run().complete)
+        assertTrue(UsbPermissionSetup.Permission.ACCESSIBILITY.granted(context))
+        assertFalse(created)
+    }
+
+    @Test fun ordinaryInstallDoesNotWriteSecureSettingsOrAppOpsDirectly() {
+        val appOps = context.getSystemService(AppOpsManager::class.java)
+        shadowOf(appOps).setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName,
+            AppOpsManager.MODE_IGNORED)
+        shadowOf(appOps).setMode(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, Process.myUid(), context.packageName,
+            AppOpsManager.MODE_IGNORED)
+        permissions.forEach { UsbPermissionSetup.grantDirect(context, it) }
+        assertNull(Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES))
+        assertFalse(UsbPermissionSetup.Permission.ACCESSIBILITY.granted(context))
+        for (op in listOf(AppOpsManager.OPSTR_GET_USAGE_STATS, AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW)) {
+            assertEquals(AppOpsManager.MODE_IGNORED, appOps.checkOpNoThrow(op, Process.myUid(), context.packageName))
+        }
     }
 
     @Test fun unapprovedConnectionDoesNotRunAnyGrant() {
@@ -177,7 +333,7 @@ class UsbPermissionSetupTest {
     }
 
     private fun operation(client: FakeClient, granted: (UsbPermissionSetup.Permission) -> Boolean = { false }) =
-        UsbPermissionSetup.Operation(context, { client }, granted)
+        UsbPermissionSetup.Operation(context, { client }, directGrant = {}, granted = granted)
 
     private fun shellFixture(initial: String, readFails: Boolean = false): String =
         """current='$initial'; saved=UNCHANGED;
